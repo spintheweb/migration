@@ -1,0 +1,14 @@
+[
+  {
+    "id": "webbase",
+    "name": "webbase",
+    "language": "sql",
+    "connection": "mssql://localhost/WebCSAVI;windowsAuth=true;odbcDriver=ODBC Driver 18 for SQL Server"
+  },
+  {
+    "id": "data",
+    "name": "data",
+    "language": "sql",
+    "connection": "mssql://localhost/DataCSAVI;windowsAuth=true;odbcDriver=ODBC Driver 18 for SQL Server"
+  }
+]
