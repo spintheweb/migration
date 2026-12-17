@@ -4,7 +4,7 @@
  */
 import { readFile, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { STWConnectors } from "../../../webspinner/stwComponents/stwConnectors.js";
+import { importWebspinner } from "../webspinner.js";
 
 /**
  * Normalizes a portal path, preserving Windows UNC paths (`\\server\share\...`
@@ -140,6 +140,7 @@ export async function extractPortalSnapshot(options = {}) {
 		throw new Error(`No "webbase" connector found in ${connectorsPath}`);
 	}
 
+	const { STWConnectors } = await importWebspinner("stwComponents/stwConnectors.js");
 	const resolved = STWConnectors.resolveConfiguration(webbaseConfig);
 	const connection = await STWConnectors.connectDatabase(resolved);
 

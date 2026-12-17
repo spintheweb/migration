@@ -2,9 +2,11 @@
  * @fileoverview Self-validates generated `webbase.wbol`, `users.json`, and `connectors.json`
  * directly against Webspinner's `WBOL` parser and `STWLayout` compiler.
  */
-import { WBOL } from "../../webspinner/stwComponents/stwWBOL.js";
-import { STWLayout } from "../../webspinner/stwComponents/stwWBLL.js";
+import { importWebspinner } from "./webspinner.js";
 import { STW_COMMON_ALL_UUIDS } from "./transform/stwCommon.js";
+
+const { WBOL } = await importWebspinner("stwComponents/stwWBOL.js");
+const { STWLayout } = await importWebspinner("stwComponents/stwWBLL.js");
 
 const RAW_SUBTYPES = new Set(["Text", "ClientScript", "Clientside", "Script", "Style", "Shortcut", "Api"]);
 const INVALID_XML_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;

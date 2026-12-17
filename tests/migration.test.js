@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { extractPortalSnapshot, resolveConnectorsPath, resolvePortalPath } from "../src/db/extract.js";
 import { parseArgs } from "../src/migrate.js";
+import { resolveWebspinnerDir } from "../src/webspinner.js";
 import { dedupeSlug, guidToUuid, normalizeRoleId, toSlug } from "../src/transform/ids.js";
 import { rewritePlaceholders, sanitizeXmlText, transformQuery } from "../src/transform/wbpl.js";
 import { buildIndexedLinksFallback, rewriteEsiteClientJs, transformWbll } from "../src/transform/wbll.js";
@@ -346,6 +347,40 @@ test("extract & cli: resolves UNC portal paths, connectors.json, env fallbacks, 
 			() => extractPortalSnapshot({ portalDir: join(tempRoot, "does-not-exist"), cwd: tempRoot }),
 			/Portal directory is unreachable/
 		);
+
+		// Monorepo sibling layout resolves to d:\Projects\spintheweb\webspinner
+		const siblingWebspinner = resolveWebspinnerDir({ env: {} });
+		assert.equal(siblingWebspinner, resolve(process.cwd(), "..", "webspinner"));
+
+		// Installed layout (<InstallDir>/migration) resolves parent <InstallDir>
+		const installedRoot = join(tempRoot, "Webspinner");
+		const installedMigration = join(installedRoot, "migration");
+		await mkdir(join(installedRoot, "stwComponents"), { recursive: true });
+		await mkdir(installedMigration, { recursive: true });
+		await writeFile(join(installedRoot, "stwComponents", "stwWBOL.js"), "", "utf8");
+		assert.equal(resolveWebspinnerDir({ env: {}, migrationRoot: installedMigration }), installedRoot);
+
+		// WEBSPINNER_DIR override takes precedence
+		assert.equal(
+			resolveWebspinnerDir({ env: { WEBSPINNER_DIR: installedRoot }, migrationRoot: process.cwd() }),
+			installedRoot
+		);
+
+		// process.loadEnvFile parses unquoted UNC PORTAL_PATH cleanly
+		const envFile = join(tempRoot, ".env");
+		await writeFile(envFile, "PORTAL_PATH=\\\\server\\share\\portal\nOUT_PATH=./output\n", "utf8");
+		const prevPortalPath = process.env.PORTAL_PATH;
+		const prevOutPath = process.env.OUT_PATH;
+		try {
+			process.loadEnvFile(envFile);
+			assert.equal(process.env.PORTAL_PATH, "\\\\server\\share\\portal");
+			assert.equal(process.env.OUT_PATH, "./output");
+		} finally {
+			if (prevPortalPath === undefined) delete process.env.PORTAL_PATH;
+			else process.env.PORTAL_PATH = prevPortalPath;
+			if (prevOutPath === undefined) delete process.env.OUT_PATH;
+			else process.env.OUT_PATH = prevOutPath;
+		}
 	} finally {
 		await rm(tempRoot, { recursive: true, force: true });
 	}
