@@ -9,7 +9,7 @@
  * - `e('|type')` -> `e('type')`, `m('name;val')` -> `m(';name;val')`
  * - Choice symbols (`c/C/d/D/r/s/S`): strip `:d` hints, swap 3-col `(val, grp, lbl)`
  *   to `(val, lbl, grp)`, rewrite connector queries, flag `vbscript;` & bitwise filters
- * - `v('hidden;name;val')` -> `k('name;val')` (session variable), strip `=Now()` with report note
+ * - `v('hidden;name;val')` -> `k('name;val')` (session variable), `=Now()` -> `@@stwnow`
  * - `a`/`A`/`o`/`O` integer page/content ID -> UUID rewriting
  * - `b(...)` button redesign (`stw*` actions, explicit SQL CUD, `t('caption')`)
  * - `\s(...)` settings normalization (`period`->`mode`, `image`->`src`, tab panel
@@ -23,6 +23,7 @@ import { rewritePlaceholders, sanitizeXmlText, transformQuery } from "./wbpl.js"
 const UNSUPPORTED_UPPER = new Set(["E", "F", "M", "N", "R", "T", "U", "V", "W"]);
 const REQUIRED_UPPER_INPUTS = new Set(["E", "M", "W", "U", "R"]);
 const CHOICE_SYMBOLS = new Set(["c", "C", "d", "D", "r", "s", "S"]);
+const VBSCRIPT_NOW_RE = /^=\s*now(?:\s*\(\s*\))?$/i;
 
 const ROW_ATTR_APPLICABLE_RENDER_AS = new Set([-200, -300, -500]); // List, Table, Form
 
@@ -332,6 +333,49 @@ function appendRequiredToAttrString(attrStr) {
 	return trimmed ? `${trimmed} required` : "required";
 }
 
+function parseNumericPageId(dest) {
+	const trimmed = String(dest ?? "").trim();
+	if (/^\d+$/.test(trimmed)) return Number(trimmed);
+	const aspMatch = /^(?:https?:\/\/[^/]+)?\/?default\.asp\?([^#]*?)(?:#[\s\S]*)?$/i.exec(trimmed);
+	if (aspMatch) {
+		const pageMatch = /(?:^|&)\*p=(\d+)(?:&|$)/i.exec(aspMatch[1] || "");
+		if (pageMatch) return Number(pageMatch[1]);
+	}
+	return null;
+}
+
+function resolveExportCallerTarget(rawDest, tokens, idx, ctx, findings) {
+	const pid = parseNumericPageId(rawDest);
+	const exportInfo = pid != null ? ctx.exportPageTargets?.get(pid) : null;
+	if (!exportInfo) return null;
+
+	let sectionNum = null;
+	let dropTokenIndex = -1;
+	for (let j = idx + 1; j < tokens.length; j++) {
+		const tok = tokens[j];
+		if (tok.kind !== "symbol" || (tok.name !== "p" && tok.name !== "q")) break;
+		if (tok.name === "p" && tok.arg != null) {
+			const parts = splitWbllArgs(tok.arg);
+			if (parts[0]?.trim().toLowerCase() === "section" && /^-?\d+$/.test(parts[1]?.trim() ?? "")) {
+				sectionNum = Number(parts[1].trim());
+				dropTokenIndex = j;
+				break;
+			}
+		}
+	}
+
+	const targetCid = (sectionNum != null ? exportInfo.bySection.get(sectionNum) : exportInfo.bySection.get(1000)) ?? exportInfo.defaultContentId;
+	const targetPath = ctx.contentIdToPath?.get(targetCid) ?? ctx.contentIdToUuid?.get(targetCid);
+	if (!targetPath) return null;
+
+	findings.autoConverted.push({
+		location: ctx.location || "unknown",
+		rule: "export-caller-target",
+		detail: `Rewrote export page ${pid}${sectionNum != null ? ` (section=${sectionNum})` : ""} target -> ${targetPath}`
+	});
+	return { targetPath, dropTokenIndex };
+}
+
 function resolvePageTarget(dest, ctx, findings) {
 	const trimmed = String(dest ?? "").trim();
 	if (!trimmed || trimmed === ".") return trimmed;
@@ -482,14 +526,14 @@ function rewriteStaticContentUrlLiteral(literal, contentIdToUuid) {
 	return {
 		contentId,
 		uuid,
-		url: `/${uuid}${rest.length ? `?${rest.join("&")}` : ""}`
+		search: rest.length ? `?${rest.join("&")}` : ""
 	};
 }
 
 /**
  * Rewrites legacy eSite client JS helpers (`eSiteSC`/`eSiteGC`/`eSiteCC` -> `stwSC`/`stwGC`/`stwCC`,
- * static `eSiteRefresh`/`eSitePopup` -> `fetch('/<uuid>...')`), and flags dynamic or unsupported
- * eSite JS helpers for manual review.
+ * static `eSiteRefresh`/`eSitePopup` -> `stwWS.send(JSON.stringify({ method: "PATCH", ... }))`),
+ * and flags dynamic or unsupported eSite JS helpers for manual review.
  *
  * @param {string} code JavaScript or HTML snippet.
  * @param {object} ctx Transformation context (`location`, `contentIdToUuid`).
@@ -538,7 +582,7 @@ export function rewriteEsiteClientJs(code, ctx, findings, options = {}) {
 			findings.manualReview.push({
 				location,
 				rule: "legacy-esite-js-dynamic",
-				detail: `Dynamic ${match[0].slice(0, -1)} call requires manual conversion to fetch('/<uuid>')`
+				detail: `Dynamic ${match[0].slice(0, -1)} call requires manual conversion to stwWS.send(JSON.stringify({ method: "PATCH", resource: "<uuid>", ... }))`
 			});
 			result += fullCall;
 			cursor = closeParen + 1;
@@ -572,29 +616,33 @@ export function rewriteEsiteClientJs(code, ctx, findings, options = {}) {
 			continue;
 		}
 
-		const outQuote = (!inWbllAttr && origQuote === "'" && !rewritten.url.includes('"')) ? '"' : origQuote;
-		const newUrlExpr = `${outQuote}${rewritten.url}${outQuote}${tailExpr}`;
+		const q = inWbllAttr ? origQuote : '"';
+		const props = [
+			`method: ${q}PATCH${q}`,
+			`resource: ${q}${rewritten.uuid}${q}`
+		];
+		if (!isRefresh) {
+			props.push(`options: { section: ${q}modal${q} }`);
+		}
+		if (rewritten.search !== "" || tailExpr.trim() !== "") {
+			props.push(`search: ${q}${rewritten.search}${q}${tailExpr}`);
+		}
+		const replacement = `stwWS.send(JSON.stringify({ ${props.join(", ")} }))`;
+
 		const rawCallback = (isRefresh ? args[2] : args[1]) ?? "";
 		const cb = rawCallback.trim();
-
-		const safeUrlExpr = (inWbllAttr && newUrlExpr.endsWith("'")) ? `${newUrlExpr} ` : newUrlExpr;
-		let replacement;
 		if (cb && !TRIVIAL_ESITE_CALLBACKS.has(cb)) {
-			const safeCb = (inWbllAttr && cb.endsWith("'")) ? `${cb} ` : cb;
-			replacement = `fetch(${safeUrlExpr}).then(${safeCb})`;
 			findings.manualReview.push({
 				location,
-				rule: "esite-refresh-callback",
-				detail: `Converted ${match[0].slice(0, -1)} callback to .then(...); note GET /${rewritten.uuid} pushes HTML over WebSocket and returns HTTP 204`
+				rule: "esite-ws-callback",
+				detail: `Dropped legacy ${match[0].slice(0, -1)} callback (${cb.slice(0, 80)}) when converting to stwWS.send(...); move post-render logic into target content ${rewritten.uuid}`
 			});
-		} else {
-			replacement = `fetch(${safeUrlExpr})`;
 		}
 
 		findings.autoConverted.push({
 			location,
-			rule: "esite-fetch-uuid",
-			detail: `Converted eSite${match[1]}(*r=${rewritten.contentId}) -> fetch('/${rewritten.uuid}...')`
+			rule: "esite-ws-content",
+			detail: `Converted eSite${match[1]}(*r=${rewritten.contentId}) -> stwWS.send(PATCH ${rewritten.uuid}${isRefresh ? "" : ", section=modal"})`
 		});
 
 		result += replacement;
@@ -604,18 +652,27 @@ export function rewriteEsiteClientJs(code, ctx, findings, options = {}) {
 	result += out.slice(cursor);
 
 	// 3. Flag remaining legacy eSite JS helpers
-	if (/\beSite(?:PopupListResponse|PopupList|Load|CS|CKV?|SV?|T)\b/i.test(result)) {
+	const remainingHelpers = [];
+	const seenHelpers = new Set();
+	for (const m of result.matchAll(/\beSite(?:PopupListResponse|PopupList|Load|CS|CKV?|SV?|T)\b/gi)) {
+		const key = m[0].toLowerCase();
+		if (!seenHelpers.has(key)) {
+			seenHelpers.add(key);
+			remainingHelpers.push(m[0]);
+		}
+	}
+	if (remainingHelpers.length > 0) {
 		findings.manualReview.push({
 			location,
 			rule: "legacy-esite-js",
-			detail: "Script calls remaining legacy eSite JS helper(s)"
+			detail: `Script references remaining legacy eSite JS helper(s): ${remainingHelpers.join(", ")}`
 		});
 	}
 
 	return result;
 }
 
-function transformButton(arg, followingTokens, ctx, findings) {
+function transformButton(arg, followingTokens, ctx, findings, overrideDest = null) {
 	const parts = splitWbllArgs(arg ?? "");
 	const location = ctx.location || "unknown";
 	const rawDest = parts[0] ?? "";
@@ -625,7 +682,7 @@ function transformButton(arg, followingTokens, ctx, findings) {
 	const routine = (parts[4] ?? "").trim().toLowerCase();
 	const extra = parts.slice(5).map((p) => rewritePlaceholders(p, ctx, findings));
 
-	const dest = resolvePageTarget(rawDest, ctx, findings);
+	const dest = overrideDest ?? resolvePageTarget(rawDest, ctx, findings);
 	const captionHtml = `${rawImage ? `<img src="${rawImage}" alt="">` : ""}${rawCaption}`;
 
 	let actionArgs = [];
@@ -720,7 +777,14 @@ function transformChoice(name, arg, ctx, findings) {
 	if (parts[1] && parts[1].trim().startsWith("=")) {
 		const expr = parts[1].trim();
 		const bitwise = /^=cint\(\s*"0(@[a-z0-9_]+)"\s*\)\s+and\s+(\d+)$/i.exec(expr);
-		if (bitwise) {
+		if (VBSCRIPT_NOW_RE.test(expr)) {
+			parts[1] = "@@stwnow";
+			findings.autoConverted.push({
+				location,
+				rule: "vbscript-now",
+				detail: `Converted VBScript "${expr}" -> "@@stwnow" in ${name}(...)`
+			});
+		} else if (bitwise) {
 			parts[1] = `@${bitwise[1].slice(1)}`;
 			findings.autoConverted.push({
 				location,
@@ -922,11 +986,14 @@ export function transformWbll(rawLayout, ctx, findings) {
 
 		if (name === "b") {
 			if (arg != null) {
-				const { bStr, tStr } = transformButton(arg, tokens.slice(idx + 1), ctx, findings);
+				const rawDest = splitWbllArgs(arg)[0] ?? "";
+				const exportTarget = resolveExportCallerTarget(rawDest, tokens, idx, ctx, findings);
+				const { bStr, tStr } = transformButton(arg, tokens.slice(idx + 1), ctx, findings, exportTarget?.targetPath ?? null);
 				out.push(bStr);
 				// Preserve any chained p(...) / q(...) directly after b(...) before emitting t('caption')
 				while (idx + 1 < tokens.length && tokens[idx + 1].kind === "symbol" && (tokens[idx + 1].name === "p" || tokens[idx + 1].name === "q")) {
 					idx++;
+					if (exportTarget && idx === exportTarget.dropTokenIndex) continue;
 					const chained = tokens[idx];
 					const cArg = chained.arg != null ? rewritePlaceholders(chained.arg.replaceAll("\\;", ";"), ctx, findings) : null;
 					out.push(cArg != null ? `${chained.name}('${cArg}')` : chained.name);
@@ -947,6 +1014,15 @@ export function transformWbll(rawLayout, ctx, findings) {
 						location: ctx.location,
 						rule: "input-pipe-prefix",
 						detail: `Stripped leading "|" from e('${arg}')`
+					});
+				}
+				if (parts[2] && VBSCRIPT_NOW_RE.test(parts[2].trim())) {
+					const rawVal = parts[2].trim();
+					parts[2] = "@@stwnow";
+					findings.autoConverted.push({
+						location: ctx.location,
+						rule: "vbscript-now",
+						detail: `Converted VBScript "${rawVal}" -> "@@stwnow" in e(...)`
 					});
 				}
 				out.push(`e('${joinWbllArgs(parts)}')`);
@@ -994,12 +1070,13 @@ export function transformWbll(rawLayout, ctx, findings) {
 					out.push(`k('${joinWbllArgs(kArgs)}')`);
 					continue;
 				}
-				if (parts[2]?.trim().match(/^=now(\(\))?$/i)) {
-					parts[2] = "";
-					findings.manualReview.push({
+				if (parts[2] && VBSCRIPT_NOW_RE.test(parts[2].trim())) {
+					const rawVal = parts[2].trim();
+					parts[2] = "@@stwnow";
+					findings.autoConverted.push({
 						location: ctx.location,
 						rule: "vbscript-now",
-						detail: `Removed VBScript "=Now()" from v(...); provide timestamp via SQL GETDATE() or j(...)`
+						detail: `Converted VBScript "${rawVal}" -> "@@stwnow" in v(...)`
 					});
 				} else if (parts[2]?.trim().startsWith("=")) {
 					findings.manualReview.push({
@@ -1018,12 +1095,13 @@ export function transformWbll(rawLayout, ctx, findings) {
 		if (name === "h") {
 			if (arg != null) {
 				const parts = splitWbllArgs(arg).map((p) => rewritePlaceholders(p, ctx, findings));
-				if (parts[1]?.trim().match(/^=now(\(\))?$/i)) {
-					parts[1] = "";
-					findings.manualReview.push({
+				if (parts[1] && VBSCRIPT_NOW_RE.test(parts[1].trim())) {
+					const rawVal = parts[1].trim();
+					parts[1] = "@@stwnow";
+					findings.autoConverted.push({
 						location: ctx.location,
 						rule: "vbscript-now",
-						detail: `Removed VBScript "=Now()" from h('${parts[0]}'); use SQL GETDATE() or DEFAULT`
+						detail: `Converted VBScript "${rawVal}" -> "@@stwnow" in h('${parts[0]}')`
 					});
 				} else if (parts[1]?.trim().startsWith("=")) {
 					findings.manualReview.push({
@@ -1052,8 +1130,20 @@ export function transformWbll(rawLayout, ctx, findings) {
 						detail: `Converted a('*t') -> A('${currentPageTarget}')`
 					});
 				} else {
-					const target = resolvePageTarget(arg, ctx, findings);
-					out.push(`${name}('${target}')`);
+					const exportTarget = resolveExportCallerTarget(arg, tokens, idx, ctx, findings);
+					if (exportTarget) {
+						out.push(`${name}('${exportTarget.targetPath}')`);
+						while (idx + 1 < tokens.length && tokens[idx + 1].kind === "symbol" && (tokens[idx + 1].name === "p" || tokens[idx + 1].name === "q")) {
+							idx++;
+							if (idx === exportTarget.dropTokenIndex) continue;
+							const chained = tokens[idx];
+							const cArg = chained.arg != null ? rewritePlaceholders(chained.arg.replaceAll("\\;", ";"), ctx, findings) : null;
+							out.push(cArg != null ? `${chained.name}('${cArg}')` : chained.name);
+						}
+					} else {
+						const target = resolvePageTarget(arg, ctx, findings);
+						out.push(`${name}('${target}')`);
+					}
 				}
 			} else {
 				out.push(name);

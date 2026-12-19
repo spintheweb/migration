@@ -56,9 +56,9 @@ async function main() {
 	});
 	const security = migrateSecurity(snapshot, { pwdCipher: snapshot.globalConfig.pwdCipher }, findings);
 	const connectors = migrateConnectors(snapshot, { keepWebbase: opts.keepWebbase }, findings);
-	const { xml: wbolXml, stats } = buildWbol(snapshot, security, { useCommon: opts.useCommon }, findings);
+	const { xml: wbolXml, stats, elementLines } = buildWbol(snapshot, security, { useCommon: opts.useCommon }, findings);
 	const validation = validateMigrationOutput({ wbolXml, users: security.users, connectors });
-	const reportMd = buildMigrationReport({ ...stats, portalDir: snapshot.portalDir }, validation, findings);
+	const reportMd = buildMigrationReport({ ...stats, portalDir: snapshot.portalDir }, validation, findings, new Date(), { elementLines });
 
 	if (!opts.dryRun) {
 		await mkdir(outDir, { recursive: true });

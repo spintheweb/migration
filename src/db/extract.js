@@ -79,7 +79,8 @@ export function parseSectionMapping(aspText) {
 		[1, "header"],
 		[2, "leftPanel"],
 		[3, "main"],
-		[4, "rightPanel"]
+		[4, "rightPanel"],
+		[5, "footer"]
 	]);
 	if (!aspText) return map;
 	for (const match of aspText.matchAll(/class="([^"]+)"[^>]*>[^<]*<%[^%]*\.section\s+(\d+)/gi)) {

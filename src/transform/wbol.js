@@ -5,7 +5,7 @@
 import { dedupeSlug, guidToUuid, toSlug } from "./ids.js";
 import { sanitizeXmlText, transformQuery } from "./wbpl.js";
 import { rewriteDefaultAspPageLinks, rewriteEsiteClientJs, transformWbll } from "./wbll.js";
-import { matchStwCommonContent, STW_COMMON_UUIDS } from "./stwCommon.js";
+import { matchStwCommonContent, matchStwCommonPage, STW_COMMON_UUIDS } from "./stwCommon.js";
 
 const RENDER_AS_TYPE_MAP = new Map([
 	[-100, "text"],
@@ -30,6 +30,18 @@ const RENDER_AS_TYPE_MAP = new Map([
 
 const RAW_LAYOUT_TYPES = new Set(["text", "clientside", "script", "style", "shortcut", "api"]);
 
+function inferResourceExtension(content, rawLayout, template) {
+	const layout = String(rawLayout ?? "").trim();
+	const query = String(content.fQuery ?? "");
+	if (/@@json\b/i.test(layout) || /^[\[{][\s\S]*[\]}]$/.test(layout) || /\bfor\s+json\b/i.test(query) || /\bspstw\b/i.test(query)) {
+		return ".json";
+	}
+	if (/\bfor\s+xml\b/i.test(query) || /^<\?xml\b/i.test(layout)) {
+		return ".xml";
+	}
+	return template === "export.asp" ? ".csv" : ".txt";
+}
+
 function escapeXmlAttr(value) {
 	return sanitizeXmlText(value).text
 		.replaceAll("&", "&amp;")
@@ -43,6 +55,17 @@ function escapeXmlText(value) {
 		.replaceAll("&", "&amp;")
 		.replaceAll("<", "&lt;")
 		.replaceAll(">", "&gt;");
+}
+
+export function buildPortalUrl(site) {
+	const rawUrl = String(site?.fURL ?? "").trim();
+	if (!rawUrl) return "";
+	if (/^[a-z][a-z0-9+.-]*:\/\//i.test(rawUrl)) return rawUrl.replace(/\/+$/, "");
+	const cleanedPath = rawUrl.replace(/^\/+/, "").replace(/\/+$/, "");
+	if (!cleanedPath) return "";
+	const rawProtocol = String(site?.fProtocol || "https://").trim() || "https://";
+	const protocol = rawProtocol.endsWith("://") ? rawProtocol : `${rawProtocol.replace(/:?\/*$/, "")}://`;
+	return `${protocol}${cleanedPath}`;
 }
 
 export function formatSequence(value) {
@@ -222,11 +245,16 @@ export function buildWbol(snapshot, security, options = {}, findings) {
 	}
 
 	// Pass 1: Precompute deduplicated localized slugs and full slash paths
+	const pageTemplateById = new Map(
+		snapshot.pages.map((p) => [Number(p.fId), String(p.fTemplate ?? "").trim().toLowerCase()])
+	);
+	const exportContentMeta = new Map();
+	const exportPageTargets = new Map();
 	const areaMeta = new Map();
 	const pageMeta = new Map();
 	const contentMeta = new Map();
 
-	const buildLocalizedSlugs = (names, fallbackPrefix, usedByLang) => {
+	const buildLocalizedSlugs = (names, fallbackPrefix, usedByLang, ext = "") => {
 		const slugs = new Map();
 		for (const lang of portalLangs) {
 			if (!names.has(lang)) continue;
@@ -235,7 +263,8 @@ export function buildWbol(snapshot, security, options = {}, findings) {
 				used = new Set();
 				usedByLang.set(lang, used);
 			}
-			const baseSlug = toSlug(names.get(lang), fallbackPrefix);
+			let baseSlug = toSlug(names.get(lang), fallbackPrefix);
+			if (ext && !baseSlug.endsWith(ext)) baseSlug = `${baseSlug}${ext}`;
 			slugs.set(lang, dedupeSlug(baseSlug, used));
 		}
 		return slugs;
@@ -272,11 +301,27 @@ export function buildWbol(snapshot, security, options = {}, findings) {
 			pageMeta.set(pid, { names: pNames, slugs: pSlugs, paths: pPaths });
 
 			const contentUsedByLang = new Map();
+			const pageTpl = pageTemplateById.get(pid) || "";
 			for (const content of contentsByPage.get(pid) ?? []) {
 				const cid = Number(content.fId);
+				const renderAs = Number(content.fRenderAs);
+				let ext = "";
+				if ((pageTpl === "export.asp" || pageTpl === "none.asp") && (renderAs === -900 || renderAs === -100)) {
+					const defaultLayoutRaw = textLookup.get(cid)?.get(defaultLang) ?? "";
+					ext = inferResourceExtension(content, defaultLayoutRaw, pageTpl);
+					exportContentMeta.set(cid, { template: pageTpl, ext });
+					let targetInfo = exportPageTargets.get(pid);
+					if (!targetInfo) {
+						targetInfo = { defaultContentId: cid, bySection: new Map() };
+						exportPageTargets.set(pid, targetInfo);
+					}
+					const secNum = Number(content.fSection);
+					targetInfo.bySection.set(secNum, cid);
+					if (secNum === 1000) targetInfo.defaultContentId = cid;
+				}
 				const rawName = String(content.fDescription || `content-${cid}`);
 				const cNames = new Map([[defaultLang, rawName]]);
-				const cSlugs = buildLocalizedSlugs(cNames, `content-${cid}`, contentUsedByLang);
+				const cSlugs = buildLocalizedSlugs(cNames, `content-${cid}`, contentUsedByLang, ext);
 				const cPaths = new Map();
 				for (const lang of portalLangs) {
 					const pagePath = pPaths.get(lang) ?? pPaths.get(defaultLang) ?? "";
@@ -307,7 +352,7 @@ export function buildWbol(snapshot, security, options = {}, findings) {
 		return { pageIdToPath, contentIdToPath };
 	};
 
-	// Detect all content IDs targeted by static eSitePopup(...*r=<id>...) calls
+	// Detect all content IDs targeted by static eSitePopup(...*r=<id>...) calls or external o(<id>) / shortcut fIdRef
 	const popupTargetContentIds = new Set();
 	for (const row of snapshot.texts) {
 		const txt = String(row.fText ?? "");
@@ -317,8 +362,25 @@ export function buildWbol(snapshot, security, options = {}, findings) {
 			popupTargetContentIds.add(Number(m[1]));
 		}
 	}
+	const externallyReferencedContentIds = new Set();
+	for (const c of snapshot.contents) {
+		if (Number(c.fRenderAs) === -700 && c.fIdRef != null) {
+			externallyReferencedContentIds.add(Number(c.fIdRef));
+		}
+		const cTexts = textLookup.get(Number(c.fId));
+		if (!cTexts) continue;
+		for (const txt of cTexts.values()) {
+			for (const m of String(txt).matchAll(/\bo\s*\(\s*['"](\d+)['"]\s*\)/gi)) {
+				externallyReferencedContentIds.add(Number(m[1]));
+			}
+			for (const m of String(txt).matchAll(/\*r=(\d+)/gi)) {
+				externallyReferencedContentIds.add(Number(m[1]));
+			}
+		}
+	}
 
 	const stats = {
+		portalUrl: buildPortalUrl(site),
 		areas: snapshot.areas.length,
 		pages: snapshot.pages.length,
 		contents: snapshot.contents.length,
@@ -330,26 +392,30 @@ export function buildWbol(snapshot, security, options = {}, findings) {
 		const cid = Number(content.fId);
 		const uuid = contentIdToUuid.get(cid);
 		const renderAs = Number(content.fRenderAs);
-		const type = RENDER_AS_TYPE_MAP.get(renderAs) ?? "text";
+		const exportMeta = exportContentMeta.get(cid);
+		const type = exportMeta ? "text" : (RENDER_AS_TYPE_MAP.get(renderAs) ?? "text");
 		const location = `content:${cid} (${content.fDescription})`;
 
 		const cMeta = contentMeta.get(cid);
 		const nameMap = cMeta.names;
 		const slugMap = cMeta.slugs;
 
-		// Section mapping: 1..4 -> header/leftPanel/main/rightPanel; eSitePopup target with 0 -> modal; negative/custom -> omitted
+		// Section mapping: 1..5 (and any positive section in sectionMap) -> header/leftPanel/main/rightPanel/footer;
+		// <= 0 (0 or negative) -> unsectioned (or modal if targeted by eSitePopup); export/none -> omitted; unknown > 0 -> omitted + notice
 		const secNum = Number(content.fSection);
 		let sectionAttr = "";
-		if (secNum >= 1 && secNum <= 4 && snapshot.sectionMap.has(secNum)) {
+		if (exportMeta) {
+			sectionAttr = "";
+		} else if (secNum > 0 && snapshot.sectionMap.has(secNum)) {
 			sectionAttr = ` section="${escapeXmlAttr(snapshot.sectionMap.get(secNum))}"`;
-		} else if ((secNum === 0 || Number.isNaN(secNum)) && popupTargetContentIds.has(cid)) {
+		} else if ((secNum <= 0 || Number.isNaN(secNum)) && popupTargetContentIds.has(cid)) {
 			sectionAttr = ` section="modal"`;
 			findings.autoConverted.push({
 				location,
 				rule: "popup-target-modal",
 				detail: `Set section="modal" on eSitePopup target content ${cid}`
 			});
-		} else if (secNum !== 0) {
+		} else if (secNum > 0) {
 			findings.manualReview.push({
 				location,
 				rule: "custom-section-omitted",
@@ -402,12 +468,14 @@ export function buildWbol(snapshot, security, options = {}, findings) {
 		let connectorName = rawDs;
 		if (rawDs.toLowerCase() === "esite") connectorName = "";
 		const rawQuery = String(content.fQuery ?? "").trim();
-		const transformedQuery = rawQuery ? transformQuery(rawQuery, { location }, findings) : "";
+		const transformedQuery = rawQuery
+			? transformQuery(rawQuery, { location, groupIdToRole: security.groupIdToRole }, findings)
+			: "";
 		if (transformedQuery && /\beSite(?:Popup|Refresh)\s*\(/i.test(transformedQuery)) {
 			findings.manualReview.push({
 				location,
 				rule: "sql-esite-js",
-				detail: "SQL query emits legacy eSitePopup/eSiteRefresh call; review and convert to fetch('/<uuid>')"
+				detail: "SQL query emits legacy eSitePopup/eSiteRefresh call; review and convert to stwWS.send(JSON.stringify({ method: \"PATCH\", resource: \"<uuid>\", ... }))"
 			});
 		}
 
@@ -449,6 +517,8 @@ export function buildWbol(snapshot, security, options = {}, findings) {
 					contentIdToPath,
 					pageIdToUuid,
 					contentIdToUuid,
+					exportPageTargets,
+					groupIdToRole: security.groupIdToRole,
 					isTabPanel: tabPanelContentIds.has(cid)
 				};
 				if (isRaw) {
@@ -470,6 +540,24 @@ export function buildWbol(snapshot, security, options = {}, findings) {
 					layoutEntries.set(lang, transformWbll(rawL, langCtx, findings));
 				}
 			}
+		}
+
+		if (exportMeta) {
+			if (exportMeta.template === "export.asp") {
+				const directive = `\\s('disposition="attachment" filename="{{@filename}${exportMeta.ext}}"')`;
+				if (layoutEntries.size === 0) {
+					layoutEntries.set(defaultLang, directive);
+				} else {
+					for (const [lang, txt] of layoutEntries) {
+						layoutEntries.set(lang, txt ? `${directive}\n${txt}` : directive);
+					}
+				}
+			}
+			findings.autoConverted.push({
+				location,
+				rule: "export-text-resource",
+				detail: `Migrated ${exportMeta.template} content ${cid} -> type="text" resource (${slugMap.get(defaultLang)})`
+			});
 		}
 
 		// Options for PageLinks (-102) and Tabs (-105)
@@ -537,18 +625,47 @@ export function buildWbol(snapshot, security, options = {}, findings) {
 
 		const tpl = String(page.fTemplate ?? "").trim();
 		if (tpl && tpl.toLowerCase() !== "default.asp") {
-			findings.manualReview.push({
-				location: `page:${pid}`,
-				rule: "non-default-template",
-				detail: `Page ${pid} uses template "${tpl}" (STW defaults to index.html)`
-			});
+			if (exportPageTargets.has(pid)) {
+				findings.autoConverted.push({
+					location: `page:${pid}`,
+					rule: "export-template-migrated",
+					detail: `Migrated ${tpl} page ${pid} contents to direct text resources`
+				});
+			} else {
+				findings.manualReview.push({
+					location: `page:${pid}`,
+					rule: "non-default-template",
+					detail: `Page ${pid} uses template "${tpl}" (STW defaults to index.html)`
+				});
+			}
+		}
+
+		const pageContents = contentsByPage.get(pid) ?? [];
+		if (useCommon && !exportPageTargets.has(pid)) {
+			const hasExternalRef = pageContents.some((c) => externallyReferencedContentIds.has(Number(c.fId)));
+			const pageCommonMatch = !hasExternalRef
+				? matchStwCommonPage(page, pageContents, textLookup, defaultLang)
+				: null;
+			if (pageCommonMatch) {
+				stats.stwCommonReplaced++;
+				findings.stwCommonReplacements.push({
+					location: `page:${pid} (${names.get(defaultLang) ?? ""})`,
+					kind: pageCommonMatch.kind,
+					targetUuid: pageCommonMatch.targetUuid,
+					reason: pageCommonMatch.reason
+				});
+				let xml = `${indent}<page uuid="${uuid}" origin="${siteUuid}" ref="${pageCommonMatch.targetUuid}">\n`;
+				xml += renderNameXml(names, slugs, `${indent}\t`);
+				xml += renderVisibilityXml(security.pageVisibility.get(pid), `${indent}\t`);
+				xml += `${indent}</page>\n`;
+				return xml;
+			}
 		}
 
 		let xml = `${indent}<page uuid="${uuid}" origin="${siteUuid}">\n`;
 		xml += renderNameXml(names, slugs, `${indent}\t`);
 		xml += renderVisibilityXml(security.pageVisibility.get(pid), `${indent}\t`);
 
-		const pageContents = contentsByPage.get(pid) ?? [];
 		if (pageContents.length > 0) {
 			xml += `${indent}\t<children>\n`;
 			for (const content of pageContents) {
@@ -598,8 +715,17 @@ export function buildWbol(snapshot, security, options = {}, findings) {
 	const siteNames = getLocalizedValues(textLookup, site.fName, defaultLang, portalLangs);
 	if (siteNames.size === 0) siteNames.set(defaultLang, String(site.fURL || "Migrated Portal").replace(/\/+$/, ""));
 
+	let childrenXml = "";
+	for (const area of areasByParent.get("root") ?? []) {
+		childrenXml += renderAreaXml(area, "\t\t");
+	}
+	const usedLangs = new Set([defaultLang]);
+	for (const lang of siteNames.keys()) usedLangs.add(lang);
+	for (const match of childrenXml.matchAll(/\bxml:lang="([^"]+)"/g)) usedLangs.add(match[1]);
+	const emittedLangs = [defaultLang, ...[...usedLangs].filter((l) => l !== defaultLang).sort()];
+
 	let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
-	xml += `<webbase xmlns="https://spintheweb.org/schemas/wbol.xsd" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="https://spintheweb.org/schemas/wbol.xsd /schemas/wbol.xsd" uuid="${siteUuid}" mainpage="${mainpageUuid}" protocol="${escapeXmlAttr(protocol)}" langs="${escapeXmlAttr(portalLangs.join(" "))}">\n`;
+	xml += `<webbase xmlns="https://spintheweb.org/schemas/wbol.xsd" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="https://spintheweb.org/schemas/wbol.xsd /schemas/wbol.xsd" uuid="${siteUuid}" mainpage="${mainpageUuid}" protocol="${escapeXmlAttr(protocol)}" langs="${escapeXmlAttr(emittedLangs.join(" "))}">\n`;
 	xml += `\t<visibility>\n`;
 	for (const role of security.allRoles) {
 		xml += role === "root"
@@ -609,11 +735,28 @@ export function buildWbol(snapshot, security, options = {}, findings) {
 	xml += `\t</visibility>\n`;
 	xml += renderNameXml(siteNames, null, "\t");
 	xml += `\t<children>\n`;
-	for (const area of areasByParent.get("root") ?? []) {
-		xml += renderAreaXml(area, "\t\t");
-	}
+	xml += childrenXml;
 	xml += `\t</children>\n`;
 	xml += `</webbase>\n`;
 
-	return { xml, stats };
+	const uuidLineMap = new Map();
+	const xmlLines = xml.split("\n");
+	for (let i = 0; i < xmlLines.length; i++) {
+		const m = /<(?:webbase|area|page|content)\b[^>]*\buuid="([^"]+)"/.exec(xmlLines[i]);
+		if (m) uuidLineMap.set(m[1], i + 1);
+	}
+	const elementLines = new Map();
+	const registerElementLine = (key, uuid) => {
+		const line = uuidLineMap.get(uuid);
+		if (line != null) {
+			elementLines.set(key, line);
+			elementLines.set(uuid, line);
+		}
+	};
+	registerElementLine(`site:${site.fId}`, siteUuid);
+	for (const [aid, uuid] of areaIdToUuid) registerElementLine(`area:${aid}`, uuid);
+	for (const [pid, uuid] of pageIdToUuid) registerElementLine(`page:${pid}`, uuid);
+	for (const [cid, uuid] of contentIdToUuid) registerElementLine(`content:${cid}`, uuid);
+
+	return { xml, stats, elementLines };
 }

@@ -30,7 +30,7 @@ Code-verified comparison between **KeyVisions eSite** ([reference/esite.chm](../
 | `-601` | ImageMap | 0 | `imagemap` | `eSiteImageMaps` has 20 rows in `WebCSAVI` |
 | `-700` | Shortcut | 63 | `shortcut` | `ref="<targetContentUuid>"` mapped from `fIdRef` |
 | `-800` | Calendar | 2 | `calendar` | Month/week/day calendar |
-| `-900` | Object | 4 | `api` (or `text`/`script`) | In `WebCSAVI` used for JSON/WBDL endpoints on `export.asp` / `default.asp` |
+| `-900` | Object | 4 | `api` (or `text` on `export.asp` / `none.asp`) | In `WebCSAVI` used for CSV/JSON endpoints on `export.asp` / `none.asp`, migrated to unsectioned `type="text"` resources with inferred slug extensions |
 | `-901` | ServerCode | 0 | `serverside` | VBScript in eSite vs Node.js in STW |
 | `-902` | ClientCode | 9 | `clientside` / `script` | Client-side JS/HTML |
 
@@ -44,13 +44,14 @@ Per [portal/default.asp](../portal/default.asp) and `wbol.xsd` (`SectionType`: `
 | `2` | 57 | `leftPanel` | Left sidebar |
 | `3` | 102 | `main` | Main body |
 | `4` | 28 | `rightPanel` | Right sidebar |
-| `0` | 76 | *(omitted)* | Embedded (`o(...)`), modal/popup, or helper content; promote popup forms to `section="modal"` where appropriate |
-| `-1`, `-3`, `1000` | 7 (`-1`: 2, `-3`: 4, `1000`: 1) | *(review)* | Disabled/draft/custom sections; review before emitting |
+| `5` | 0 | `footer` | Bottom footer band (used by some portals) |
+| `0`, `< 0` (`-1`, `-3`, ...) | 76 (`0`), 6 (`-1`: 2, `-3`: 4) | *(omitted)* | Unsectioned / embedded (`o(...)`), modal/popup, or helper content. Negative `fSection` means no section — conventionally `-N` records that a content originally lived in section `N` and is no longer rendered automatically on the page (only when referenced via `o(...)`, `eSiteRefresh()`, `eSitePopup()`, etc.); promote popup targets to `section="modal"` |
+| `> 5` (e.g., `1000`) | 1 (`1000`: 1) | *(omitted / review)* | Unknown/custom positive section; used on `export.asp` / `none.asp` resources or flagged with `custom-section-omitted` on standard pages |
 
 ### Page Templates (`eSitePages.fTemplate`)
 
 - `WebCSAVI`: `default.asp` (57), `export.asp` (2), `none.asp` (1).
-- STW: `template` defaults to `index.html`; `export.asp` / `none.asp` endpoints map to `api` content or custom template/download endpoints.
+- STW: `template` defaults to `index.html`; `export.asp` / `none.asp` `Object` (`-900`) and `Text` (`-100`) contents migrate to unsectioned `type="text"` resources with inferred slug extensions (`.json`, `.xml`, `.csv`, `.txt`) — plus `\s('disposition="attachment" filename="{{@filename}<ext>}"')` for `export.asp` — leveraging `STWText` automatic CSV/JSON/XML empty-layout serialization.
 
 ### Localization & Texts (`eSiteTexts`)
 
@@ -78,7 +79,7 @@ Per [portal/default.asp](../portal/default.asp) and `wbol.xsd` (`SectionType`: `
 | `d` / `D`, `s` / `S`, `c` / `C`, `r` / `R` | 3-col optgroup order is `(value, group, label)`. Supports `:d` grid column hint (`2:4;...`), `vbscript;` source, and uppercase `R`. | 3-col optgroup order is `(value, label, group)`. Accepts only `"1"`, `"2"`, `"3"`, or `<connector>;<query>`. `C` = `data-stw-tristate`; `R` removed. | Swap cols 2 & 3 on 3-col queries; strip `:d` hints (e.g. `2:4;` -> `2;`, content `647`); replace `vbscript;` sources; lowercase `R` -> `r`. |
 | `n` / `N` | `n('1;a;b;c')` is **1-based** for inline lists (`action(value)` where `action(0)="1"`), **0-based** for SQL `rs.Move`. `N` supported. | `n('1;a;b;c')` is **0-based** (`options[index]`). `N` removed. | **Index base difference** (5 layouts). Adjust 1-based inline list values or prepend dummy item; lowercase `N` -> `n`. |
 | `f` / `F` | VB `FormatField` formatting. `F` supported. | `Intl.NumberFormat` / `Intl.DateTimeFormat` with masks (`0#,`, `yyyy`, `MM`, `dd`, `HH`, `mm`, `ss`). `F` removed. | `f(` in 2 layouts. Verify format masks and lowercase `F` -> `f`. |
-| `v` / `V` | `v('format;name;valueExpr')`; supports `=VBScript` (e.g. `v(';;=Now')`) and `v('hidden;name;val')`. `V` supported. | `v('format;name;value')`; WBPL only (no `=VBScript`), formats number/date, sets `@@name`. No `hidden` mode; `V` removed. | `v(` in 5 layouts. Convert `v('hidden;...')` (content `670`) to `k(...)` (session variable, unlike `h` which is a temporary hidden form input); replace `=VBScript`; lowercase `V` -> `v`. |
+| `v` / `V` | `v('format;name;valueExpr')`; supports `=VBScript` (e.g. `v(';;=Now')`) and `v('hidden;name;val')`. `V` supported. | `v('format;name;value')`; WBPL only (no `=VBScript`), formats number/date, sets `@@name`. No `hidden` mode; `V` removed. | `v(` in 5 layouts. Convert `v('hidden;...')` (content `670`) to `k(...)` (session variable, unlike `h` which is a temporary hidden form input); convert `=Now`/`=Now()` to `@@stwnow` and replace other `=VBScript`; lowercase `V` -> `v`. |
 | `h` | `h('name;value')` -> `<input type="hidden">` | Same (`h('name;value')`) | 34 layouts; compatible after placeholder/expression migration. |
 | `k` | `k('name;value')` -> sets `@@name` | Same (ignores names starting with `stw`) | 6 layouts; compatible. |
 | `w` / `W` | `w('name;value')` -> `<input type="password">`. `W` supported. | Same (`w('name;value')`). `W` removed. | 2 layouts; lowercase `W` -> `w`. |
@@ -114,11 +115,12 @@ Per [portal/default.asp](../portal/default.asp) and `wbol.xsd` (`SectionType`: `
 | `period` | 2 | Calendar mode (`month\|week\|day`) | **Renamed**: STW Calendar uses `mode="month\|week\|day"` (plus `field`, `date`) |
 | `image` | 0 | Imagemap image | **Renamed**: STW Imagemap uses `src="..."` (plus `alt`, `field`, `key`) |
 | `cols` | 0 | Multi-form columns / tree depth | **Changed**: STW Pivot uses `cols` for pivot columns; forms use CSS/layout |
-| `error` | 2 | Inline error message | **Not supported**: STW uses `stwError` content/dialogs |
+| `error` | 2 | Inline error message: evaluates expression (looking up numeric IDs via `LocalizedText`), emits `<div class='eSiteErr'>...</div>` after rendering, and resets `Session("eSiteErr")` / `Session("eSiteErrDescription")` | **Not supported** (low/no impact notice; STW uses `stwError` content/dialogs) |
 | `break` | 2 | Table grouping header row on field change (e.g. `5192`) | **Supported** (`<tr class="stwTableBreakRow"><td colspan="...">value</td></tr>` in `stwTable.js`, case-insensitive field lookup) |
-| `short` | 2 | Abbreviated rendering | **Not supported** |
-| `refresh` | 1 | Auto-refresh interval | **Not supported** |
-| `reload`, `live`, `grid`, `transpose`, `frame`, `pages`, `attributes`, `id`, `form` | 0 | Various eSite layout/rendering flags | **Not supported / Obsolete** (`grid` inline table editing in STW is driven automatically by `key="..."` + CUD buttons or bulk edit) |
+| `short` | 2 | Compact rendering (default `True`): in Calendars uses short weekday names (`"ddd"` vs `"dddd"`); also hides single-tab bar in Tabs, lazy-prunes collapsed Tree branches, omits unlinked PathLinks areas, and suppresses non-leaf PageLinks anchors | **Not supported** (low/no impact notice) |
+| `refresh` | 1 | AJAX partial-content update flag (default `False`): appends `*r=<id>` / `eSiteLoad(...)` / `class='eSiteRefreshable'` + `*aAJAX=1` on Tabs (on-demand tab loading), Forms/Tables with buttons, sorting, paging, Calendar scroll, and Tree expand | **Not supported** (low/no impact notice; STW uses `stwWS` / WebSocket partial updates) |
+| `reload` | 0 | Repopulates form/hidden/key fields from `eSiteParameters` saved on POST for the session/content (or session ID when `Val(reload) > 1`); deletes saved rows when falsy | **Not supported** (low/no impact notice) |
+| `live`, `grid`, `transpose`, `frame`, `pages`, `attributes`, `id`, `form` | 0 | Various eSite layout/rendering flags | **Not supported / Obsolete** (`grid` inline table editing in STW is driven automatically by `key="..."` + CUD buttons or bulk edit) |
 
 ### Critical `WebCSAVI` Caveats
 
@@ -181,7 +183,7 @@ Comparing `ExpParse` / `ExpValue` / `ExpClean` in [reference/WebPage.cls](../ref
 | `@@eSiteKeyValue` | `@@stwkeyvalue` | 14 | Last inserted/updated/deleted record key |
 | `@@eSiteErr` / `@@eSiteErrDescription` | *(runtime error handling)* | 5 (+1 `@@eSiteErroDescription` typo) | Replaced by `stwError` / action results |
 | `@@eSiteCurrentContent` | *(content context)* | 2 | No direct 1:1 placeholder |
-| `@@eSiteCurrent`, `@@eSiteSessionID`, `@@eSiteSessionDecimalSeparator`, `@@eSiteQueryColumns`, `@@eSiteFileName`, `@@eSiteFileSize`, `@@eSiteFileType`, `@@eSitePresetFileName`, `@@eSiteManage`, `@@eSiteVerbose`, `@@eSiteDisableForms`, `@@eSiteParameters`, `@@eSiteKeyExpires`, `@@eAttribute*` | *(various / obsolete)* | 0 | STW adds `@@stwrows`, `@@query_string`, `@@stwversion`, `@@stwallow_ai` |
+| `@@eSiteCurrent`, `@@eSiteSessionID`, `@@eSiteSessionDecimalSeparator`, `@@eSiteQueryColumns`, `@@eSiteFileName`, `@@eSiteFileSize`, `@@eSiteFileType`, `@@eSitePresetFileName`, `@@eSiteManage`, `@@eSiteVerbose`, `@@eSiteDisableForms`, `@@eSiteParameters`, `@@eSiteKeyExpires`, `@@eAttribute*` | *(various / obsolete)* | 0 | STW adds `@@stwnow`, `@@stwrows`, `@@query_string`, `@@stwversion`, `@@stwallow_ai` |
 
 ---
 
@@ -229,8 +231,9 @@ Logon, logoff, password recovery, profile, change password, and user administrat
 
 ### Scripting, ASP & Client-Side Gaps
 
-- **VBScript scope & strategy**: VBScript has been kept to a minimum (if not zero) in portals over the last 15 years. Rather than building a full VBScript transpiler, the migrator will deterministically auto-convert recurring idioms (`=Now()`, bitwise `cint(...) and N`, `esite;ismember;...`) and report any rare custom VBScript for manual conversion to SQL, client `j(...)`, or a `node` connector script.
+- **VBScript scope & strategy**: VBScript has been kept to a minimum (if not zero) in portals over the last 15 years. Rather than building a full VBScript transpiler, the migrator will deterministically auto-convert recurring idioms (`=Now()` -> `@@stwnow`, bitwise `cint(...) and N`, `esite;ismember;...`) and report any rare custom VBScript for manual conversion to SQL, client `j(...)`, or a `node` connector script.
 - `eSiteTexts` `fLanguage='vbscript'` (`HandleEntity`, `Max`, `IIf`, `SendMail` via CDO SMTP) -> STW `stwMailConnector.js` / Studio user management.
-- Client/ASP files in [portal/](../portal): `scripts/esite.js` (`eSitePopup`, `eSiteRefresh`, `eSiteGC`, `eSiteSC`, `eSitePopupList*`), `kv-jsonform.js`, `kvSchedule.js`, `kvTags.js`, `styles/site.css.asp`, `download.asp`, `export.asp`, `print.asp`, `state.asp`.
-- **17 layouts** in `WebCSAVI` contain `=VBScript` expressions (e.g. `=Now`, `=cint("0@etype") and 1`) that must be rewritten to SQL/WBPL/JS.
+- Client/ASP files in [portal/](../portal): `scripts/esite.js` (`eSitePopup`, `eSiteRefresh`, `eSiteGC`, `eSiteSC`, `eSitePopupList`, `eSiteSetupPopupList`, `eSitePopupListResponse`), `kv-jsonform.js`, `kvSchedule.js`, `kvTags.js`, `styles/site.css.asp`, `download.asp`, `export.asp`, `print.asp`, `state.asp`.
+  - `eSitePopupListResponse(event, dest, value, label, ...)` works with `eSitePopupList` / `eSiteSetupPopupList` to open a popup content for choice selection and write the selected value/label back into the calling form element.
+- **17 layouts** in `WebCSAVI` contain `=VBScript` expressions (e.g. `=Now` -> `@@stwnow`, `=cint("0@etype") and 1`) that must be rewritten to SQL/WBPL/JS.
 - **XML sanitization**: `portale.csavi.it.xml` contained 8 `0x1F` control characters; sanitize text pulled from `WebCSAVI` before emitting `webbase.wbol`.

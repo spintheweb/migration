@@ -30,7 +30,24 @@ export function classifyReviewItems(items = []) {
 	return { actionRequired, notices };
 }
 
-function renderGroupedItems(items) {
+function formatLocation(location, elementLines, wbolFile = "webbase.wbol") {
+	const raw = String(location ?? "");
+	if (!elementLines || elementLines.size === 0) return `**${raw}**`;
+	const langMatch = /^(.*?)(\s+\[[a-z0-9-]+\])$/i.exec(raw);
+	const base = langMatch ? langMatch[1] : raw;
+	const langSuffix = langMatch ? langMatch[2] : "";
+	let line;
+	const idMatch = /^(content|page|area|site):(\d+)\b/i.exec(base);
+	if (idMatch) {
+		line = elementLines.get(`${idMatch[1].toLowerCase()}:${idMatch[2]}`);
+	} else {
+		const uuidMatch = /^([wapc][0-9A-Za-z]{21,22})\b/.exec(base);
+		if (uuidMatch) line = elementLines.get(uuidMatch[1]);
+	}
+	return line != null ? `**[${base}](${wbolFile}#L${line})**${langSuffix}` : `**${raw}**`;
+}
+
+function renderGroupedItems(items, formatLoc) {
 	if (items.length === 0) return ["None.", ""];
 	const byRule = new Map();
 	for (const item of items) {
@@ -43,7 +60,7 @@ function renderGroupedItems(items) {
 		out.push(`### \`${rule}\` (${list.length})`, "");
 		list.forEach((item, index) => {
 			const cleanDetail = String(item.detail ?? "").replace(/\r?\n+\s*/g, " ").trim();
-			out.push(`${index + 1}. **${item.location}**: ${cleanDetail}`);
+			out.push(`${index + 1}. ${formatLoc(item.location)}: ${cleanDetail}`);
 		});
 		out.push("");
 	}
@@ -57,14 +74,18 @@ function renderGroupedItems(items) {
  * @param {object} validation Validation result from `validateMigrationOutput`.
  * @param {{ manualReview: Array, autoConverted: Array, stwCommonReplacements: Array }} findings
  * @param {Date|string} [generatedAt] Report generation timestamp (defaults to `new Date()`).
+ * @param {{ elementLines?: Map<string, number>|null, wbolFile?: string }} [options] Report formatting options.
  * @returns {string} Markdown report.
  */
-export function buildMigrationReport(stats, validation, findings, generatedAt = new Date()) {
+export function buildMigrationReport(stats, validation, findings, generatedAt = new Date(), options = {}) {
+	const { elementLines = null, wbolFile = "webbase.wbol" } = options;
+	const formatLoc = (loc) => formatLocation(loc, elementLines, wbolFile);
 	const timestamp = generatedAt instanceof Date ? generatedAt.toISOString() : String(generatedAt);
 	const { actionRequired, notices } = classifyReviewItems(findings.manualReview);
 	const lines = [
 		"# KeyVisions eSite -> Spin the Web Migration Report",
 		"",
+		...(stats.portalUrl ? [`Portal URL: ${stats.portalUrl}`] : []),
 		`Generated: \`${timestamp}\``,
 		...(stats.portalDir ? [`Source portal: \`${stats.portalDir}\``] : []),
 		"",
@@ -84,7 +105,7 @@ export function buildMigrationReport(stats, validation, findings, generatedAt = 
 		`| Notices (low / no impact) | ${notices.length} |`,
 		`| Auto-converted items | ${findings.autoConverted.length} |`,
 		"",
-		"> **Notes**: `esite.js` is not migrated (`stwClient.js` and `stwWS` manage partial updates and dialogs; `eSiteSC`/`eSiteGC`/`eSiteCC` map to `stwSC`/`stwGC`/`stwCC`). WBLL layout targets use slash-separated paths, static `eSiteRefresh`/`eSitePopup` calls rewrite to `fetch('/<uuid>...')` (with popup targets promoted to `section=\"modal\"`), and sequences are rounded to at most 2 decimal places.",
+		"> **Notes**: `esite.js` is not migrated (`stwClient.js` and `stwWS` manage partial updates and dialogs; `eSiteSC`/`eSiteGC`/`eSiteCC` map to `stwSC`/`stwGC`/`stwCC`). WBLL layout targets use slash-separated paths, static `eSiteRefresh`/`eSitePopup` calls rewrite to WebSocket `stwWS.send(JSON.stringify({ method: \"PATCH\", resource: \"<uuid>\", ... }))` requests (with `options: { section: \"modal\" }` and `section=\"modal\"` promotion for popup targets), and sequences are rounded to at most 2 decimal places.",
 		""
 	];
 
@@ -93,23 +114,23 @@ export function buildMigrationReport(stats, validation, findings, generatedAt = 
 		lines.push("None.", "");
 	} else {
 		validation.errors.forEach((err, index) => {
-			lines.push(`${index + 1}. **${err.location}**: ${err.message}`);
+			lines.push(`${index + 1}. ${formatLoc(err.location)}: ${err.message}`);
 		});
 		lines.push("");
 	}
 
 	lines.push("## Action Required", "", "Inspect each item below; Webspinner may interpret or render these differently.", "");
-	lines.push(...renderGroupedItems(actionRequired));
+	lines.push(...renderGroupedItems(actionRequired, formatLoc));
 
 	lines.push("## Notices (Low / No Impact)", "");
-	lines.push(...renderGroupedItems(notices));
+	lines.push(...renderGroupedItems(notices, formatLoc));
 
 	lines.push("## \`stwCommon\` Replacements", "");
 	if (findings.stwCommonReplacements.length === 0) {
 		lines.push("None.", "");
 	} else {
 		findings.stwCommonReplacements.forEach((item, index) => {
-			lines.push(`${index + 1}. **${item.location}** -> \`${item.targetUuid}\` (${item.kind}): ${item.reason}`);
+			lines.push(`${index + 1}. ${formatLoc(item.location)} -> \`${item.targetUuid}\` (${item.kind}): ${item.reason}`);
 		});
 		lines.push("");
 	}
@@ -119,7 +140,7 @@ export function buildMigrationReport(stats, validation, findings, generatedAt = 
 		lines.push("None.", "");
 	} else {
 		findings.autoConverted.forEach((item, index) => {
-			lines.push(`${index + 1}. \`${item.rule}\` at **${item.location}**: ${item.detail}`);
+			lines.push(`${index + 1}. \`${item.rule}\` at ${formatLoc(item.location)}: ${item.detail}`);
 		});
 		lines.push("");
 	}

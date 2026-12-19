@@ -3,14 +3,14 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { extractPortalSnapshot, resolveConnectorsPath, resolvePortalPath } from "../src/db/extract.js";
+import { extractPortalSnapshot, parseSectionMapping, resolveConnectorsPath, resolvePortalPath } from "../src/db/extract.js";
 import { parseArgs } from "../src/migrate.js";
 import { resolveWebspinnerDir } from "../src/webspinner.js";
 import { dedupeSlug, guidToUuid, normalizeRoleId, toSlug } from "../src/transform/ids.js";
 import { rewritePlaceholders, sanitizeXmlText, transformQuery } from "../src/transform/wbpl.js";
 import { buildIndexedLinksFallback, rewriteEsiteClientJs, transformWbll } from "../src/transform/wbll.js";
 import { migrateSecurity } from "../src/transform/security.js";
-import { buildWbol, formatSequence } from "../src/transform/wbol.js";
+import { buildPortalUrl, buildWbol, formatSequence } from "../src/transform/wbol.js";
 import { buildMigrationReport, classifyReviewItems } from "../src/report.js";
 import { validateMigrationOutput } from "../src/validate.js";
 import { STWLayout } from "../../webspinner/stwComponents/stwWBLL.js";
@@ -55,6 +55,41 @@ test("wbpl: placeholder rewriting and XML 1.0 sanitization", () => {
 
 	const q2 = rewritePlaceholders("WHERE l LIKE '@*l5%' AND kv = '@@eSiteKeyValue' AND c = '@@eSiteCurrentContent'", { location: "test" }, findings);
 	assert.equal(q2, "WHERE l LIKE '@letter%' AND kv = '@@stwkeyvalue' AND c = '@@stworigin'");
+
+	// eSiteRelations ismember() SQL rewriting -> '@@stwroles'...
+	const groupIdToRole = new Map([[-4, "administrator"], [8, "Livello_4"], [9, "Livello_3"], [225, "CSA"]]);
+	const relFindings = newFindings();
+	const relQ = transformQuery(
+		"SELECT CASE WHEN EXISTS(SELECT TOP 1 fChildId FROM WebCSAVI.dbo.eSiteRelations WITH (NOLOCK) WHERE fChildId = CAST('@@eSiteLoginId' AS INT) AND fParentId IN (225, 9, 8)) THEN '' ELSE 'none' END AS visibile",
+		{ location: "content:5254", groupIdToRole },
+		relFindings
+	);
+	assert.equal(
+		relQ,
+		"SELECT CASE WHEN ('CSA' IN ('@@stwroles'...) OR 'Livello_3' IN ('@@stwroles'...) OR 'Livello_4' IN ('@@stwroles'...) OR 'root' IN ('@@stwroles'...)) THEN '' ELSE 'none' END AS visibile"
+	);
+	assert.ok(relFindings.autoConverted.some((a) => a.rule === "esite-relations-ismember"));
+	assert.equal(relFindings.manualReview.some((m) => m.rule === "legacy-esite-table-query"), false);
+
+	const notExistsQ = transformQuery(
+		"IF (NOT EXISTS(SELECT * FROM dbo.eSiteRelations WHERE fChildId = @@eSiteLoginId AND fParentId = -4)) EXEC dbo.spAutorizzaUtente '@fId', '@@eSiteLogin'",
+		{ location: "content:4983", groupIdToRole },
+		relFindings
+	);
+	assert.equal(
+		notExistsQ,
+		"IF (NOT ('administrator' IN ('@@stwroles'...) OR 'root' IN ('@@stwroles'...))) EXEC dbo.spAutorizzaUtente '@fId', '@@stwlogin'"
+	);
+
+	// Unmapped group ID stays intact and is flagged
+	const unmappedFindings = newFindings();
+	const unmappedQ = transformQuery(
+		"SELECT * FROM t WHERE EXISTS(SELECT 1 FROM dbo.eSiteRelations WHERE fChildId = @@eSiteLoginId AND fParentId = 999)",
+		{ location: "content:999", groupIdToRole },
+		unmappedFindings
+	);
+	assert.match(unmappedQ, /eSiteRelations/);
+	assert.ok(unmappedFindings.manualReview.some((m) => m.rule === "legacy-esite-table-query"));
 });
 
 test("wbll: transforms symbols, uppercase + required, choices, buttons, settings, and compiles with STWLayout", async () => {
@@ -79,6 +114,9 @@ test("wbll: transforms symbols, uppercase + required, choices, buttons, settings
 	const raw = [
 		`\\s('caption="<i>Test</i>" period="month" error="err" ')`,
 		`v('hidden;fGroup;0')`,
+		`v(';;=Now')`,
+		`h('fDataUltimaModifica;=Now()')`,
+		`e('|datetime-local;fWhen;=Now()')`,
 		`l('Data')e('|date;fData')`,
 		`l('Note')M('fNote')\\a('style="width:100%\\; height:5em"')`,
 		`l('Tipo')r(';4;2:4;1;A;2;B')`,
@@ -94,6 +132,11 @@ test("wbll: transforms symbols, uppercase + required, choices, buttons, settings
 	const transformed = transformWbll(raw, ctx, findings);
 	assert.match(transformed, /\\s\('caption="<i>Test<\/i>" mode="month"'\)/);
 	assert.match(transformed, /k\('fGroup;0'\)/);
+	assert.match(transformed, /v\(';;@@stwnow'\)/);
+	assert.match(transformed, /h\('fDataUltimaModifica;@@stwnow'\)/);
+	assert.match(transformed, /e\('datetime-local;fWhen;@@stwnow'\)/);
+	assert.ok(findings.autoConverted.some((a) => a.rule === "vbscript-now"));
+	assert.equal(findings.manualReview.some((m) => m.rule === "vbscript-now"), false);
 	assert.match(transformed, /e\('date;fData'\)/);
 	assert.match(transformed, /m\(';fNote'\)\\a\('style="width:100%; height:5em" required'\)/);
 	assert.match(transformed, /r\(';4;2;1;A;2;B'\)/);
@@ -111,6 +154,9 @@ test("wbll: transforms symbols, uppercase + required, choices, buttons, settings
 	const wbllSession = { sessionId: "test-session", placeholders: new Map([["@@stwlanguage", "en"]]), baseurl: "", tz: "UTC" };
 	await new STWLayout("k('fGroup;0')").render([], new Map(), wbllSession, "");
 	assert.equal(wbllSession.placeholders.get("@@fgroup"), "0");
+	const { HTML: nowHtml } = await new STWLayout("v(';;@@stwnow')h('fDataUltimaModifica;@@stwnow')").render([], new Map(), wbllSession, "");
+	assert.match(nowHtml, /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+	assert.doesNotMatch(nowHtml, /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/);
 
 	// Tab panel omits redundant header/caption
 	const tabPanelOut = transformWbll(`\\s('caption="Info" header="Sub" key="fId"')l('X')f`, { ...ctx, isTabPanel: true }, findings);
@@ -161,9 +207,11 @@ test("wbll: collapses \\n\\A(...) -> \\n(...), keeps \\A on List/Table/Form with
 	assert.ok(memberFindings.autoConverted.some((a) => a.rule === "setting-ismember"));
 	assert.equal(memberFindings.manualReview.length, 0);
 	const makeSess = (roles) => ({ sessionId: "test-session", roles, placeholders: new Map([["@@stwlanguage", "en"]]), baseurl: "", tz: "UTC" });
-	assert.doesNotMatch((await new STWLayout(memberOut).render([], new Map(), makeSess(["Livello_3"]), "")).HTML, /\bdisabled\b/);
-	assert.doesNotMatch((await new STWLayout(memberOut).render([], new Map(), makeSess(["root"]), "")).HTML, /\bdisabled\b/);
-	assert.match((await new STWLayout(memberOut).render([], new Map(), makeSess(["Livello_1"]), "")).HTML, /\bdisabled\b/);
+	assert.match((await new STWLayout(memberOut).render([], new Map(), makeSess(["Livello_3"]), "")).HTML, /<input\b/);
+	assert.match((await new STWLayout(memberOut).render([], new Map(), makeSess(["root"]), "")).HTML, /<input\b/);
+	const disabledMemberHtml = (await new STWLayout(memberOut).render([], new Map(), makeSess(["Livello_1"]), "")).HTML;
+	assert.match(disabledMemberHtml, /<output\b/);
+	assert.doesNotMatch(disabledMemberHtml, /<input\b/);
 });
 
 test("wbol & wbll: formatSequence rounds to <=2 decimals and rewriteEsiteClientJs converts refresh/popup/cookies", () => {
@@ -187,43 +235,77 @@ test("wbol & wbll: formatSequence rounds to <=2 decimals and rewriteEsiteClientJ
 		`eSiteSC(what, eSiteGC(what) ^ value);`,
 		`eSiteRefresh('?*p=115&*r=645', 645);`,
 		`eSiteRefresh('default.asp?*r=666', 666);`,
+		`eSiteRefresh("/?*r=645&fId=" + id, 645);`,
 		`eSitePopup("/?*r=5064&idGruppo={@idGruppo}" + (id ? "&fId=" + id : ""), eSiteSetupPopupList);`,
 		`eSitePopup("/?*r=" + idContent);`
 	].join("\n");
 
 	const outJs = rewriteEsiteClientJs(js, ctx, findings, { inWbllAttr: false });
 	assert.match(outJs, /stwSC\(what, stwGC\(what\) \^ value\);/);
-	assert.match(outJs, /fetch\("\/c0000000000000000000645"\);/);
-	assert.match(outJs, /fetch\("\/c0000000000000000000666"\);/);
-	assert.match(outJs, /fetch\("\/c0000000000000000005064\?idGruppo=\{@idGruppo\}" \+ \(id \? "&fId=" \+ id : ""\)\);/);
+	assert.match(outJs, /stwWS\.send\(JSON\.stringify\(\{ method: "PATCH", resource: "c0000000000000000000645" \}\)\);/);
+	assert.match(outJs, /stwWS\.send\(JSON\.stringify\(\{ method: "PATCH", resource: "c0000000000000000000666" \}\)\);/);
+	assert.match(outJs, /stwWS\.send\(JSON\.stringify\(\{ method: "PATCH", resource: "c0000000000000000000645", search: "\?fId=" \+ id \}\)\);/);
+	assert.match(outJs, /stwWS\.send\(JSON\.stringify\(\{ method: "PATCH", resource: "c0000000000000000005064", options: \{ section: "modal" \}, search: "\?idGruppo=\{@idGruppo\}" \+ \(id \? "&fId=" \+ id : ""\) \}\)\);/);
 	assert.match(outJs, /eSitePopup\("\/\?\*r=" \+ idContent\);/);
 	assert.ok(findings.manualReview.some((m) => m.rule === "legacy-esite-js-dynamic"));
+	assert.doesNotMatch(outJs, /\bfetch\(/);
 
-	// Inside \a('...'), literal ') must never appear and STWLayout must compile cleanly
+	// Inside \a('...'), literal ') must never appear, HTML attribute quotes stay intact, and STWLayout must compile cleanly
 	const wbllPopup = [
 		`b(';stwsearch')t('Del')\\a('onclick="eSitePopup('/?*r=5173&fId={@@fId}', function(){kvSchedule()}); return false"')`,
 		`t(' ')a('.')\\a('onclick=\\'eSitePopup("/default.asp?*r=5177"); return false\\'')`
 	].join("\n");
 	const outWbll = transformWbll(wbllPopup, { ...ctx, renderAs: -500, pageId: 1 }, findings);
-	assert.match(outWbll, /fetch\('\/c0000000000000000005173\?fId=\{@@fId\}' \)\.then\(function\(\)\{kvSchedule\(\)\}\)/);
-	assert.match(outWbll, /fetch\("\/c0000000000000000005177"\)/);
+	assert.match(outWbll, /stwWS\.send\(JSON\.stringify\(\{ method: 'PATCH', resource: 'c0000000000000000005173', options: \{ section: 'modal' \}, search: '\?fId=\{@@fId\}' \}\)\)/);
+	assert.doesNotMatch(outWbll, /\.then\(/);
+	assert.ok(findings.manualReview.some((m) => m.rule === "esite-ws-callback"));
+	assert.match(outWbll, /stwWS\.send\(JSON\.stringify\(\{ method: "PATCH", resource: "c0000000000000000005177", options: \{ section: "modal" \} \}\)\)/);
+	assert.doesNotMatch(outWbll, /\bfetch\(/);
 	assert.doesNotThrow(() => new STWLayout(outWbll));
+
+	const legacyFindings = newFindings();
+	const legacyJs = [
+		`eSitePopupListResponse(event, '@dest', '@@fId', '@@fDescrizione');`,
+		`eSitePopupListResponse(event, '@dest', '@@fId', '@@fDescrizione');`,
+		`document.getElementById('eSitePopupList').style.display = 'none';`
+	].join("\n");
+	rewriteEsiteClientJs(legacyJs, ctx, legacyFindings, { inWbllAttr: false });
+	const legacyMatch = legacyFindings.manualReview.find((m) => m.rule === "legacy-esite-js");
+	assert.ok(legacyMatch);
+	assert.equal(
+		legacyMatch.detail,
+		"Script references remaining legacy eSite JS helper(s): eSitePopupListResponse, eSitePopupList"
+	);
 });
 
 test("security & wbol: builds valid WBOL, users.json, and passes Webspinner validation", () => {
 	const findings = newFindings();
+	assert.equal(parseSectionMapping("").get(5), "footer");
 	const snapshot = {
-		sectionMap: new Map([[1, "header"], [2, "leftPanel"], [3, "main"], [4, "rightPanel"]]),
+		sectionMap: parseSectionMapping(""),
 		sites: [{ fId: 0, fName: 1, fURL: "example.test/", fHomePage: 10, fLanguage: "en", fProtocol: "https://", fGUID: "{11111111-1111-1111-1111-111111111111}" }],
 		areas: [{ fId: 1, fParentArea: null, fName: 2, fMainPage: 10, fSequence: 1, fGUID: "{22222222-2222-2222-2222-222222222222}" }],
 		pages: [
 			{ fId: 10, fAreaId: 1, fTitle: 3, fTemplate: "default.asp", fGUID: "{33333333-3333-3333-3333-333333333333}" },
-			{ fId: 11, fAreaId: 1, fTitle: 4, fTemplate: "default.asp", fGUID: "{44444444-4444-4444-4444-444444444444}" }
+			{ fId: 11, fAreaId: 1, fTitle: 4, fTemplate: "default.asp", fGUID: "{44444444-4444-4444-4444-444444444444}" },
+			{ fId: 12, fAreaId: 1, fTitle: 6, fTemplate: "export.asp", fGUID: "{88888888-8888-8888-8888-888888888888}" },
+			{ fId: 13, fAreaId: 1, fTitle: 7, fTemplate: "none.asp", fGUID: "{99999999-9999-9999-9999-999999999999}" },
+			{ fId: 14, fAreaId: 1, fTitle: 8, fTemplate: "default.asp", fGUID: "{DDDDDDDD-DDDD-DDDD-DDDD-DDDDDDDDDDDD}" },
+			{ fId: 15, fAreaId: 1, fTitle: 9, fTemplate: "default.asp", fGUID: "{EEEEEEEE-EEEE-EEEE-EEEE-EEEEEEEEEEEE}" }
 		],
 		contents: [
 			{ fId: 100, fDescription: "Menu", fPageId: 10, fSection: 2, fSequence: 1, fRenderAs: -102, fDataSource: 1, fGUID: "{55555555-5555-5555-5555-555555555555}" },
 			{ fId: 101, fDescription: "Draft", fPageId: 10, fSection: -3, fSequence: 1.100000023841858, fRenderAs: -500, fDataSource: 2, fQuery: "SELECT fId, fName FROM t", fGUID: "{66666666-6666-6666-6666-666666666666}" },
-			{ fId: 102, fDescription: "PopupTarget", fPageId: 10, fSection: 0, fSequence: 3, fRenderAs: -500, fDataSource: 2, fQuery: "SELECT fId FROM t", fGUID: "{77777777-7777-7777-7777-777777777777}" }
+			{ fId: 102, fDescription: "PopupTarget", fPageId: 10, fSection: 0, fSequence: 3, fRenderAs: -500, fDataSource: 2, fQuery: "SELECT fId FROM t", fGUID: "{77777777-7777-7777-7777-777777777777}" },
+			{ fId: 103, fDescription: "Rapportini", fPageId: 12, fSection: 1, fSequence: 1, fRenderAs: -900, fDataSource: 2, fQuery: "SELECT fId, fTitle FROM t", fGUID: "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}" },
+			{ fId: 104, fDescription: "WBDL", fPageId: 12, fSection: 1000, fSequence: 2, fRenderAs: -900, fDataSource: 2, fQuery: "exec dbo.spSTW 'it'", fGUID: "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}" },
+			{ fId: 105, fDescription: "Organizzazione", fPageId: 13, fSection: 0, fSequence: 1, fRenderAs: -900, fDataSource: 2, fQuery: "SELECT fId FROM t FOR JSON PATH", fGUID: "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}" },
+			{ fId: 106, fDescription: "UsersList", fPageId: 14, fSection: 3, fSequence: 1, fRenderAs: -300, fDataSource: 1, fQuery: "SELECT fId, fName FROM dbo.eSiteEntities WHERE fGroup = 0", fGUID: "{12121212-1212-1212-1212-121212121212}" },
+			{ fId: 107, fDescription: "UserMembers", fPageId: 14, fSection: 4, fSequence: 2, fRenderAs: -300, fDataSource: 1, fQuery: "SELECT fChildId FROM dbo.eSiteRelations WHERE fParentId = @fId", fGUID: "{13131313-1313-1313-1313-131313131313}" },
+			{ fId: 108, fDescription: "MyEmail", fPageId: 15, fSection: 3, fSequence: 1, fRenderAs: -500, fDataSource: 1, fQuery: "SELECT fEmail FROM dbo.eSiteEntities WHERE fId = @@eSiteLoginId", fGUID: "{14141414-1414-1414-1414-141414141414}" },
+			{ fId: 109, fDescription: "TicketDetail", fPageId: 11, fSection: 3, fSequence: 1, fRenderAs: -500, fDataSource: 2, fQuery: "SELECT T.fId, E.fFullName FROM dbo.tTickets T LEFT JOIN dbo.eSiteEntities E ON T.fUserId = E.fId", fGUID: "{15151515-1515-1515-1515-151515151515}" },
+			{ fId: 110, fDescription: "FooterNote", fPageId: 10, fSection: 5, fSequence: 4, fRenderAs: -100, fDataSource: 2, fGUID: "{16161616-1616-1616-1616-161616161616}" },
+			{ fId: 111, fDescription: "CustomSection", fPageId: 11, fSection: 99, fSequence: 2, fRenderAs: -100, fDataSource: 2, fGUID: "{17171717-1717-1717-1717-171717171717}" }
 		],
 		texts: [
 			{ fLanguage: "en", fId: 1, fText: "Test Site" },
@@ -231,8 +313,16 @@ test("security & wbol: builds valid WBOL, users.json, and passes Webspinner vali
 			{ fLanguage: "en", fId: 3, fText: "Home" },
 			{ fLanguage: "en", fId: 4, fText: "Sub" },
 			{ fLanguage: "en", fId: 5, fText: "Go Sub" },
-			{ fLanguage: "en", fId: 101, fText: "\\s('key=\"fId\"')hl('Name')e b('11;Salva;;esite;update') a('.')\\a('onclick=\"eSitePopup('/?*r=102', eSiteSetupPopupList); return false\"')t('Open')" },
-			{ fLanguage: "en", fId: 102, fText: "\\s('key=\"fId\"')hl('ID')e" }
+			{ fLanguage: "en", fId: 6, fText: "Esporta" },
+			{ fLanguage: "en", fId: 7, fText: "Modulistica" },
+			{ fLanguage: "en", fId: 8, fText: "Utenti" },
+			{ fLanguage: "en", fId: 9, fText: "Profilo" },
+			{ fLanguage: "en", fId: 101, fText: "\\s('key=\"fId\"')hl('Name')e b('11;Salva;;esite;update') b('12;Esporta;;esite;filter')p('section;1')p('filename;Rapportini') a('.')\\a('onclick=\"eSitePopup('/?*r=102', eSiteSetupPopupList); return false\"')t('Open')" },
+			{ fLanguage: "en", fId: 102, fText: "\\s('key=\"fId\"')hl('ID')e" },
+			{ fLanguage: "en", fId: 104, fText: "@@JSON" },
+			{ fLanguage: "en", fId: 105, fText: "@@JSON" },
+			{ fLanguage: "en", fId: 109, fText: "\\s('key=\"fId\"')hl('User')f" },
+			{ fLanguage: "it", fId: 999, fText: "Orphaned unused text" }
 		],
 		links: [
 			{ fFromContent: 100, fToPage: 10, fLinkTitle: 3, fParameters: "", fSequence: 0x1000000 },
@@ -265,19 +355,42 @@ test("security & wbol: builds valid WBOL, users.json, and passes Webspinner vali
 	assert.equal(security.users[0].roles, "Livello_1");
 	assert.match(security.users[0].password, /^[0-9a-f]{32}:[0-9a-f]{64}$/);
 
-	const { xml, stats } = buildWbol(snapshot, security, { useCommon: true }, findings);
+	const { xml, stats, elementLines } = buildWbol(snapshot, security, { useCommon: true }, findings);
+	assert.equal(stats.portalUrl, "https://example.test");
+	assert.match(xml, /<webbase\b[^>]*\blangs="en"/);
 	assert.equal(stats.areas, 1);
-	assert.equal(stats.pages, 2);
-	assert.equal(stats.contents, 3);
-	// Negative fSection=-3 must omit section attribute on Draft content
+	assert.equal(stats.pages, 6);
+	assert.equal(stats.contents, 12);
+	// Negative fSection=-3 must omit section attribute silently without custom-section-omitted
 	assert.doesNotMatch(xml, /section="-3"/);
+	assert.equal(findings.manualReview.some((m) => m.location === "content:101 (Draft)" && m.rule === "custom-section-omitted"), false);
+	// fSection=5 maps to section="footer"; unknown positive fSection=99 omits section and emits custom-section-omitted
+	assert.match(xml, /section="footer"/);
+	assert.doesNotMatch(xml, /section="99"/);
+	assert.ok(findings.manualReview.some((m) => m.location === "content:111 (CustomSection)" && m.rule === "custom-section-omitted"));
 	// Float sequence noise rounded to <= 2 decimals
 	assert.match(xml, /sequence="1\.1"/);
 	assert.doesNotMatch(xml, /sequence="1\.1000/);
-	// eSitePopup target content with fSection=0 promoted to section="modal"
+	// eSitePopup target content with fSection=0 promoted to section="modal" and rewritten to stwWS.send
 	assert.match(xml, /section="modal"/);
+	assert.match(xml, /stwWS\.send\(JSON\.stringify\(\{ method: 'PATCH', resource: '/);
+	assert.match(xml, /options: \{ section: 'modal' \}/);
 	// Layout button target uses slash path instead of UUID
 	assert.match(xml, /b\('\/main-area\/sub;stwupdate;data;SELECT fId, fName FROM t'\)/);
+	// export.asp & none.asp migrated to unsectioned type="text" resources + caller rewritten
+	assert.match(xml, /<content[^>]*type="text"[^>]*>\s*<name><text xml:lang="en" slug="rapportini\.csv">Rapportini<\/text><\/name>/);
+	assert.match(xml, /\\s\('disposition="attachment" filename="\{\{@filename\}\.csv\}"'\)/);
+	assert.match(xml, /<content[^>]*type="text"[^>]*>\s*<name><text xml:lang="en" slug="wbdl\.json">WBDL<\/text><\/name>/);
+	assert.match(xml, /\\s\('disposition="attachment" filename="\{\{@filename\}\.json\}"'\)\n@@JSON/);
+	assert.match(xml, /<content[^>]*type="text"[^>]*>\s*<name><text xml:lang="en" slug="organizzazione\.json">Organizzazione<\/text><\/name>/);
+	assert.match(xml, /b\('\/main-area\/esporta\/rapportini\.csv;stwfilter'\)p\('filename;Rapportini'\)t\('Esporta'\)/);
+	assert.equal(findings.manualReview.some((m) => m.rule === "non-default-template"), false);
+	assert.equal(findings.manualReview.some((m) => m.location === "content:104 (WBDL)" && m.rule === "custom-section-omitted"), false);
+	// Legacy eSiteEntities/eSiteRelations admin & profile pages replaced with <page ref="..."> to stwCommon
+	assert.match(xml, /<page\b[^>]*ref="p62eCggnWTgLCY38i1hS3Mo">\s*<name><text xml:lang="en" slug="utenti">Utenti<\/text><\/name>\s*<\/page>/);
+	assert.match(xml, /<page\b[^>]*ref="p6Pi26Pas1d6yjlGSUVUi3s">\s*<name><text xml:lang="en" slug="profilo">Profilo<\/text><\/name>\s*<\/page>/);
+	// Domain LEFT JOIN eSiteEntities query is NOT replaced with stwCommon and stays flagged for manual review
+	assert.ok(findings.manualReview.some((m) => m.location === "content:109 (TicketDetail)" && m.rule === "legacy-esite-table-query"));
 
 	const validation = validateMigrationOutput({
 		wbolXml: xml,
@@ -285,26 +398,41 @@ test("security & wbol: builds valid WBOL, users.json, and passes Webspinner vali
 		connectors: [{ id: "data", name: "data", language: "sql", connection: "mssql://localhost/DataTest" }]
 	});
 	assert.equal(validation.valid, true, JSON.stringify(validation.errors));
-	assert.equal(validation.layoutsChecked, 2);
-	assert.equal(validation.layoutsPassed, 2);
+	assert.equal(validation.layoutsChecked, 3);
+	assert.equal(validation.layoutsPassed, 3);
 
-	const report = buildMigrationReport(stats, validation, findings, new Date("2026-12-17T06:22:45.000Z"));
-	assert.match(report, /^# KeyVisions eSite -> Spin the Web Migration Report\n\nGenerated: `2026-12-17T06:22:45\.000Z`/);
+	const report = buildMigrationReport(stats, validation, findings, new Date("2026-12-17T06:22:45.000Z"), { elementLines });
+	assert.match(report, /^# KeyVisions eSite -> Spin the Web Migration Report\n\nPortal URL: https:\/\/example\.test\nGenerated: `2026-12-17T06:22:45\.000Z`/);
+	assert.equal(buildPortalUrl({ fProtocol: "https://", fURL: "example.test/" }), "https://example.test");
+	assert.equal(buildPortalUrl({ fProtocol: "http", fURL: "portal.local/app/" }), "http://portal.local/app");
+	assert.equal(buildPortalUrl({ fProtocol: "http://", fURL: "https://already.set/" }), "https://already.set");
+	assert.equal(buildPortalUrl({ fProtocol: "https://", fURL: "" }), "");
+	assert.equal(buildPortalUrl({ fProtocol: "https://", fURL: "/" }), "");
+	const reportWithoutUrl = buildMigrationReport({ ...stats, portalUrl: "" }, validation, findings, new Date("2026-12-17T06:22:45.000Z"), { elementLines });
+	assert.match(reportWithoutUrl, /^# KeyVisions eSite -> Spin the Web Migration Report\n\nGenerated: `2026-12-17T06:22:45\.000Z`/);
+	const content101Line = elementLines.get("content:101");
+	assert.ok(Number.isInteger(content101Line) && content101Line > 1);
+	assert.match(xml.split("\n")[content101Line - 1], /<content\b/);
+	assert.match(report, new RegExp(`\\*\\*\\[content:101 \\(Draft\\)\\]\\(webbase\\.wbol#L${content101Line}\\)\\*\\*`));
+	assert.match(report, new RegExp(`\\*\\*\\[content:101 \\(Draft\\)\\]\\(webbase\\.wbol#L${content101Line}\\)\\*\\* \\[en\\]`));
 	const extraFindings = {
 		manualReview: [
 			{ location: "content:1", rule: "custom-section-omitted", detail: "Omitted section" },
 			{ location: "content:2", rule: "unsupported-setting", detail: "Dropped error setting" },
 			{ location: "content:3", rule: "legacy-esite-table-query", detail: "References eSiteEntities" }
 		],
-		autoConverted: [],
+		autoConverted: [
+			{ location: "group:5", rule: "role-name-normalize", detail: 'Group "Livello 2" -> role "Livello_2"' }
+		],
 		stwCommonReplacements: []
 	};
 	const classified = classifyReviewItems(extraFindings.manualReview);
 	assert.equal(classified.notices.length, 2);
 	assert.equal(classified.actionRequired.length, 1);
-	const groupedReport = buildMigrationReport(stats, validation, extraFindings, new Date("2026-12-17T06:22:45.000Z"));
+	const groupedReport = buildMigrationReport(stats, validation, extraFindings, new Date("2026-12-17T06:22:45.000Z"), { elementLines });
 	assert.match(groupedReport, /## Action Required\n\nInspect each item below; Webspinner may interpret or render these differently\.\n\n### `legacy-esite-table-query` \(1\)\n\n1\. \*\*content:3\*\*/);
 	assert.match(groupedReport, /## Notices \(Low \/ No Impact\)\n\n### `custom-section-omitted` \(1\)\n\n1\. \*\*content:1\*\*/);
+	assert.match(groupedReport, /1\. `role-name-normalize` at \*\*group:5\*\*:/);
 });
 
 test("extract & cli: resolves UNC portal paths, connectors.json, env fallbacks, and reports inaccessible portals", async () => {

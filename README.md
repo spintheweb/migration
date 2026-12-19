@@ -45,8 +45,8 @@ Additional `WebPage.cls` placeholders and session/application keys (not all mapp
 
 - Session/runtime keys: `@@eSiteCurrent`, `@@eSiteSessionID`, `@@eSiteSessionDecimalSeparator`, `@@eSiteQueryColumns`, `@@eSiteFileName`, `@@eSiteFileSize`, `@@eSiteFileType`, `@@eSitePresetFileName`, `@@eSiteManage`, `@@eSiteVerbose`, `@@eSiteDisableForms`, `@@eSiteParameters`, `@@eSiteKeyExpires` (legacy licensing, obsolete).
 - Page/area/site attribute placeholders: `@@eAttributeSiteName`, `@@eAttributeSiteIcon`, `@@eAttributeSiteImage`, `@@eAttributeSiteInfo`, `@@eAttributeAreaName`, `@@eAttributeAreaIcon`, `@@eAttributeAreaImage`, `@@eAttributePageTitle`, `@@eAttributePageIcon`.
-- Built-in form action target `esite;...` (`insert`, `update`, `delete`, `logon`, `find`, `filter`, `reset`, `submit`, etc.) and client JS helpers (`eSiteRefresh` fetches a content to replace/insert in the DOM + optional callback; `eSitePopup` wraps the fetched content in a modal dialog; `eSiteGC`/`eSiteSC` -> `stwGC`/`stwSC`).
-- Server-side `=VBScript` expressions (e.g., `=Now()`) were executed via an eSite VBScript session (obsolete/antique in modern portals); Windows Indexing Service (`search.collatordso`) is likewise obsolete (superseded by Windows Search).
+- Built-in form action target `esite;...` (`insert`, `update`, `delete`, `logon`, `find`, `filter`, `reset`, `submit`, etc.) and client JS helpers (`eSiteRefresh` fetches a content to replace/insert in the DOM -> `stwWS.send` `PATCH` request; `eSitePopup` wraps the fetched content in a modal dialog -> `stwWS.send` `PATCH` request with `options: { section: "modal" }`; `eSiteGC`/`eSiteSC` -> `stwGC`/`stwSC`).
+- Server-side `=VBScript` expressions were executed via an eSite VBScript session (`=Now()` maps to `@@stwnow`; other VBScript expressions are obsolete/antique in modern portals); Windows Indexing Service (`search.collatordso`) is likewise obsolete (superseded by Windows Search).
 
 ## Example Databases (`connectors.json`)
 

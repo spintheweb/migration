@@ -46,6 +46,7 @@ export function validateMigrationOutput({ wbolXml, users, connectors }) {
 	const allPages = new Set();
 	const allContents = new Set();
 	const shortcuts = [];
+	const pageShortcuts = [];
 
 	const walk = (node, trail = []) => {
 		const nodeLabel = `${node.type}:${node.uuid}`;
@@ -57,7 +58,16 @@ export function validateMigrationOutput({ wbolXml, users, connectors }) {
 			}
 		}
 
-		if (node.type === "Page") allPages.add(node.uuid);
+		if (node.type === "Page") {
+			allPages.add(node.uuid);
+			if (node.ref) {
+				pageShortcuts.push({
+					location: nodeLabel,
+					ref: node.ref,
+					hasChildren: Array.isArray(node.children) && node.children.length > 0
+				});
+			}
+		}
 		if (node.type === "Content") {
 			allContents.add(node.uuid);
 			if (node.subtype === "Shortcut" && node.ref) {
@@ -103,6 +113,18 @@ export function validateMigrationOutput({ wbolXml, users, connectors }) {
 	for (const sc of shortcuts) {
 		if (!allContents.has(sc.ref) && !STW_COMMON_ALL_UUIDS.has(sc.ref)) {
 			errors.push({ location: sc.location, message: `Shortcut ref "${sc.ref}" not found` });
+		} else if (!/^c/i.test(sc.ref)) {
+			errors.push({ location: sc.location, message: `Content shortcut ref "${sc.ref}" must point to a content UUID` });
+		}
+	}
+	for (const ps of pageShortcuts) {
+		if (!allPages.has(ps.ref) && !STW_COMMON_ALL_UUIDS.has(ps.ref)) {
+			errors.push({ location: ps.location, message: `Page shortcut ref "${ps.ref}" not found` });
+		} else if (!/^p/i.test(ps.ref)) {
+			errors.push({ location: ps.location, message: `Page shortcut ref "${ps.ref}" must point to a page UUID` });
+		}
+		if (ps.hasChildren) {
+			errors.push({ location: ps.location, message: `Page shortcut ref "${ps.ref}" must not have children` });
 		}
 	}
 
