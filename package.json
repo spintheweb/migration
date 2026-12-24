@@ -8,7 +8,7 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "migrate": "node src/migrate.js --portal C:\\Users\\gtrev\\Desktop\\portal",
+    "migrate": "node src/migrate.js",
     "test": "node --test"
   }
 }

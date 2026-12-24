@@ -10,13 +10,14 @@ conversions, outputs, and manual-review cases.
 - Protect source portal data, credentials, and generated user/configuration
   outputs. Keep credentials and portal paths in local configuration as
   documented; do not commit generated or customer-specific data.
-- WBOL output targets the documented version and must pass Migration's
-  validator, the schema in `schemas`, and Webspinner parser/layout validation.
-  The migration design documents these cross-repository dependencies; verify
-  them before changing output semantics.
+- WBOL output targets the documented version (`schemas/wbol.xsd`). Automated
+  validation in `src/validate.js` checks outputs with Webspinner's `WBOL`
+  parser, `STWLayout` compiler, and referential checks; run external XSD 1.0
+  validation against `schemas/wbol.xsd` separately when schema compliance is
+  under test. Verify cross-repository dependencies before changing output
+  semantics.
 - Run `npm test` for code changes. Run a migration only when explicitly
-  requested, with explicit source and output locations; do not blindly invoke
-  a manifest script that may contain a machine-specific default path.
+  requested, with explicit `--portal` / `PORTAL_PATH` and output locations.
 - Record data-integrity, compatibility, and manual-review requirements for
   changes that affect conversion behavior.
 

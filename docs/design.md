@@ -25,7 +25,7 @@ node src/migrate.js [--portal "\\server\share\portal"] [--connectors ./connector
 
 - **Node.js ESM (`>= 22.18`)**, matching `webspinner` and `assistant`.
 - **SQL Server access**: `mssql` + `msnodesqlv8` (matching Webspinner's `mssql://host/db;windowsAuth=true;odbcDriver=...` connector string format).
-- **Validation**: Imports Webspinner's `WBOL` parser (`../webspinner/stwComponents/stwWBOL.js`) and `STWLayout` compiler (`../webspinner/stwComponents/stwWBLL.js`), plus `../schemas/wbol.xsd` structural checks.
+- **Validation**: Imports Webspinner's `WBOL` parser (`../webspinner/stwComponents/stwWBOL.js`) and `STWLayout` compiler (`../webspinner/stwComponents/stwWBLL.js`) in `src/validate.js`; emitted WBOL targets `../schemas/wbol.xsd` (validated externally with an XSD 1.0 validator).
 
 ---
 
