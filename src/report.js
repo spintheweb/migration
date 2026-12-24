@@ -12,6 +12,18 @@ const NOTICE_RULES = new Set([
 	"n-index-base"
 ]);
 
+const PICKER_ASSISTANT_GUIDANCE = [
+	"### AI Assistant: complete `eSitePopupListResponse` migration",
+	"",
+	"1. Pair each `picker-manual` input with its result content using the legacy `data-list` ID and the linked content entries below. Inspect the original layout, `data-dest`, `data-qs`, result query, and callback; a single result content can serve multiple callers.",
+	"2. Extend the migration transformer so supported callers open the `stwCommon` modal picker (`c7l3gqALNq91WR27SuDuPp7`) with the result UUID, a unique origin token, search text, and original query parameters. Preserve existing input handlers and map selected values to destination fields in their original order, scoped to the originating form and row.",
+	"3. Convert each result layout to the picker's selection contract: a keyboard-accessible `data-stw-picker-select` element with URL-component-encoded `data-stw-picker-value-0`, `-1`, etc. Keep the query, filters, visibility, and native WBLL search. Treat database values as data, not executable JavaScript or unescaped HTML.",
+	"4. Preserve each callback's side effects after the destination fields receive their `input` events. For example, callbacks may update dependent displayed fields or set cookies used by subsequent queries. The picker emits a cancelable `stw-picker-select` event on the origin; cancel its default form `change` event when the legacy callback would replace that event. If callbacks need additional selected-row data, extend the contract safely rather than dropping the callback or evaluating callback strings.",
+	"5. Handle tag/multiple-selection pickers separately: `eSitePopupList` and `kvTags` are not equivalent to a single-value `eSitePopupListResponse`. Preserve their add/remove and stored-value behavior, or leave them explicitly flagged for manual review.",
+	"6. Keep unsupported patterns reported; do not mark a caller or result as converted until both sides and callback behavior are addressed. Check migration-transformer cases for multiple destinations, callbacks, repeated field names, missing targets, and special characters. Ask the maintainer to verify the generated WBOL and interaction, including search, keyboard selection, cancellation, and dependent pickers.",
+	""
+];
+
 /**
  * Splits `findings.manualReview` items into `actionRequired` (items needing
  * developer intervention) and `notices` (informational declarations / dropped
@@ -105,7 +117,7 @@ export function buildMigrationReport(stats, validation, findings, generatedAt = 
 		`| Notices (low / no impact) | ${notices.length} |`,
 		`| Auto-converted items | ${findings.autoConverted.length} |`,
 		"",
-		"> **Notes**: `esite.js` is not migrated (`stwClient.js` and `stwWS` manage partial updates and dialogs; `eSiteSC`/`eSiteGC`/`eSiteCC` map to `stwSC`/`stwGC`/`stwCC`). WBLL layout targets use slash-separated paths, static `eSiteRefresh`/`eSitePopup` calls rewrite to WebSocket `stwWS.send(JSON.stringify({ method: \"PATCH\", resource: \"<uuid>\", ... }))` requests (with `options: { section: \"modal\" }` and `section=\"modal\"` promotion for popup targets), and sequences are rounded to at most 2 decimal places.",
+		"> **Notes**: `esite.js` is not migrated (`stwClient.js` and `stwWS` manage partial updates and dialogs; `eSiteSC`/`eSiteGC`/`eSiteCC` map to `stwSC`/`stwGC`/`stwCC`). Supported choice pickers use the `stwCommon` modal; click or press Enter to open it. Unsupported pickers require manual migration. WBLL layout targets use slash-separated paths, static `eSiteRefresh`/`eSitePopup` calls rewrite to WebSocket `stwWS.send(JSON.stringify({ method: \"PATCH\", resource: \"<uuid>\", ... }))` requests (with `options: { section: \"modal\" }` and `section=\"modal\"` promotion for popup targets), and sequences are rounded to at most 2 decimal places.",
 		""
 	];
 
@@ -120,6 +132,10 @@ export function buildMigrationReport(stats, validation, findings, generatedAt = 
 	}
 
 	lines.push("## Action Required", "", "Inspect each item below; Webspinner may interpret or render these differently.", "");
+	if (actionRequired.some(item => item.rule === "picker-manual" ||
+		(item.rule === "legacy-esite-js" && /\beSitePopupListResponse\b/i.test(item.detail)))) {
+		lines.push(...PICKER_ASSISTANT_GUIDANCE);
+	}
 	lines.push(...renderGroupedItems(actionRequired, formatLoc));
 
 	lines.push("## Notices (Low / No Impact)", "");

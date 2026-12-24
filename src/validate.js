@@ -8,7 +8,7 @@ import { STW_COMMON_ALL_UUIDS } from "./transform/stwCommon.js";
 const { WBOL } = await importWebspinner("stwComponents/stwWBOL.js");
 const { STWLayout } = await importWebspinner("stwComponents/stwWBLL.js");
 
-const RAW_SUBTYPES = new Set(["Text", "ClientScript", "Clientside", "Script", "Style", "Shortcut", "Api"]);
+const RAW_SUBTYPES = new Set(["Text", "Resource", "Shortcut", "Api"]);
 const INVALID_XML_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
 
 /**

@@ -18,6 +18,7 @@
  * - Pure WBLL fallback for `IndexedLinks` (`fRenderAs = -103`)
  */
 import { normalizeGroupNameToRoleId } from "./ids.js";
+import { STW_COMMON_UUIDS } from "./stwCommon.js";
 import { rewritePlaceholders, sanitizeXmlText, transformQuery } from "./wbpl.js";
 
 const UNSUPPORTED_UPPER = new Set(["E", "F", "M", "N", "R", "T", "U", "V", "W"]);
@@ -502,6 +503,76 @@ function splitJsCallArgs(argText) {
 	return args;
 }
 
+export function pickerResponseFields(layout) {
+	const tokens = tokenizeWbll(layout);
+	const rows = tokens.filter(token => token.kind === "symbol" && token.name === "\\A" &&
+		/\beSitePopupListResponse\s*\(/i.test(token.arg ?? ""));
+	if (rows.length !== 1 || (layout.match(/\beSitePopupListResponse\s*\(/gi) ?? []).length !== 1)
+		return null;
+	const arg = rows[0].arg;
+	const match = /\bonclick\s*=\s*"([^"]*)"/i.exec(arg);
+	if (!match) return null;
+	const call = /^\s*eSitePopupListResponse\s*\(/i.exec(match[1]);
+	if (!call) return null;
+	const open = call[0].lastIndexOf("(");
+	const close = findMatchingParen(match[1], open);
+	if (close < 0 || !/^\s*;?\s*$/.test(match[1].slice(close + 1))) return null;
+	const args = splitJsCallArgs(match[1].slice(open + 1, close));
+	if (args.length < 3 || !/^event$/i.test(args[0]) || !/^(['"])@dest\1$/i.test(args[1])) return null;
+	const fields = args.slice(2).map(value => /^(['"])(@@[a-z][a-z0-9_]*)\1$/i.exec(value)?.[2]);
+	if (fields.some(value => !value)) return null;
+	return { fields, rowArg: arg, onclick: match[0] };
+}
+
+function rewritePickerInput(attrs, ctx, findings, attachedToInput = true) {
+	if (!/\bdata-list\b/i.test(attrs)) return attrs;
+	const list = /\bdata-list\s*=\s*(["'])(\d+)\1/i.exec(attrs);
+	const id = list ? Number(list[2]) : null;
+	const target = ctx.pickerTargets?.get(id);
+	const dest = /\bdata-dest\s*=\s*(["'])([^"']*)\1/i.exec(attrs);
+	const names = dest?.[2].trim().split(/\s+/).filter(Boolean) ?? [];
+	if (!attachedToInput || !target || /\btype\s*=\s*["']tags["']/i.test(attrs) ||
+		!dest || names.length === 0 || names.length > target.fields.length ||
+		names.some(name => !/^[a-z_][a-z0-9_.-]*$/i.test(name)) ||
+		/\bon(?:click|keydown|input)\s*=/i.test(attrs)) {
+		findings.manualReview.push({
+			location: ctx.location,
+			rule: "picker-manual",
+			detail: `Picker data-list${id === null ? "" : `="${id}"`} needs manual migration (unsupported target, destinations, tags, or existing event handlers)`
+		});
+		return attrs;
+	}
+	const open = `if(typeof stwWS===\`undefined\`||!stwWS||stwWS.readyState!==1){stwMessage(\`Picker connection unavailable\`,\`error\`);return}const p=new URLSearchParams(location.search);new URLSearchParams(this.dataset.stwPickerQs||\`\`).forEach((v,k)=>p.set(k,v));const token=crypto.randomUUID();this.dataset.stwPickerOrigin=token;p.set(\`pickercontent\`,\`${target.uuid}\`);p.set(\`pickertoken\`,token);p.set(\`txt\`,this.value);stwWS.send(JSON.stringify({method:\`PATCH\`,resource:\`${STW_COMMON_UUIDS.pickerModal}\`,options:{section:\`modal\`},search:\`?\`+p.toString()}))`;
+	const clear = "if(!event.isTrusted)return;const f=this.form||this.closest(`form`),r=this.closest(`tr`);if(!f)return;this.dataset.stwPickerDest.split(/\\s+/).forEach(n=>{const a=[...f.elements].filter(x=>x.name===n&&x.type===`hidden`),b=r?a.filter(x=>r.contains(x)):[],v=b.length?b:a;if(v.length===1)v[0].value=``})";
+	const rewritten = attrs
+		.replace(list[0], `data-stw-picker-dest="${dest[2]}"`)
+		.replace(dest[0], "")
+		.replace(/\bdata-qs\s*=/i, "data-stw-picker-qs=")
+		+ ` onclick="${open}" onkeydown="if(event.key===\`Enter\`){event.preventDefault();${open}}" oninput="${clear}"`;
+	findings.autoConverted.push({
+		location: ctx.location,
+		rule: "picker-input",
+		detail: `Converted data-list="${id}" to the stwCommon modal picker`
+	});
+	return rewritten;
+}
+
+function rewritePickerRow(arg, ctx, findings) {
+	const response = ctx.pickerResponse;
+	if (!response || arg !== response.rowArg) return null;
+	const prepare = "this.querySelectorAll(`[data-stw-picker-raw]`).forEach((e,i)=>this.setAttribute(`data-stw-picker-value-`+i,encodeURIComponent(e.textContent)))";
+	const row = arg.replace(response.onclick, `data-stw-picker-select role="button" tabindex="0" onclick="${prepare}" onkeydown="if(event.key===\`Enter\`||event.key===\` \`){${prepare}}"`);
+	const values = response.fields.map((field, index) =>
+		`l('')\\a('hidden data-stw-picker-raw')e(';stwPickerValue${index};${field}')`
+	).join("");
+	findings.autoConverted.push({
+		location: ctx.location,
+		rule: "picker-response",
+		detail: "Converted eSitePopupListResponse to the stwCommon picker selection contract"
+	});
+	return { row, values };
+}
+
 function rewriteStaticContentUrlLiteral(literal, contentIdToUuid) {
 	const qIndex = literal.indexOf("?");
 	if (qIndex === -1) return null;
@@ -891,6 +962,7 @@ export function transformWbll(rawLayout, ctx, findings) {
 
 	const tokens = tokenizeWbll(sanitized);
 	const out = [];
+	let pickerValues = "";
 
 	for (let idx = 0; idx < tokens.length; idx++) {
 		const tok = tokens[idx];
@@ -925,6 +997,10 @@ export function transformWbll(rawLayout, ctx, findings) {
 		if (name === "\\a") {
 			if (arg != null) {
 				let cleaned = rewritePlaceholders(arg.replaceAll("\\;", ";"), ctx, findings);
+				let previous = idx - 1;
+				while (previous >= 0 && tokens[previous].kind === "ws") previous--;
+				cleaned = rewritePickerInput(cleaned, ctx, findings,
+					tokens[previous]?.kind === "symbol" && /^(?:e|E)$/.test(tokens[previous].name));
 				cleaned = rewriteEsiteClientJs(cleaned, ctx, findings, { inWbllAttr: true });
 				cleaned = rewriteDefaultAspPageLinks(cleaned, ctx);
 				out.push(`\\a('${cleaned}')`);
@@ -944,7 +1020,9 @@ export function transformWbll(rawLayout, ctx, findings) {
 				});
 			}
 			if (arg != null) {
-				const cleaned = cleanRowAttrArg(arg, ctx, findings);
+				const picker = rewritePickerRow(arg, ctx, findings);
+				if (picker) pickerValues = picker.values;
+				const cleaned = cleanRowAttrArg(picker?.row ?? arg, ctx, findings);
 				out.push(`\\A('${cleaned}')`);
 			} else {
 				out.push("\\A");
@@ -1234,15 +1312,19 @@ export function transformWbll(rawLayout, ctx, findings) {
 		if (needsRequired) idx = applyRequiredAfter(tokens, idx, out, ctx, findings);
 	}
 
+	if (pickerValues) {
+		out.push(`l('Search')e('search;txt;')b(';stwfilter')t('Search')${pickerValues}`);
+	}
 	return out.join("");
 }
 
 function applyRequiredAfter(tokens, idx, out, ctx, findings) {
 	if (idx + 1 < tokens.length && tokens[idx + 1].kind === "symbol" && tokens[idx + 1].name === "\\a") {
 		const nextTok = tokens[idx + 1];
-		const cleaned = nextTok.arg != null
+		let cleaned = nextTok.arg != null
 			? rewritePlaceholders(nextTok.arg.replaceAll("\\;", ";"), ctx, findings)
 			: "";
+		cleaned = rewritePickerInput(cleaned, ctx, findings);
 		out.push(`\\a('${appendRequiredToAttrString(cleaned)}')`);
 		return idx + 1;
 	}

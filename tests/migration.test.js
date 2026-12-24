@@ -8,7 +8,7 @@ import { parseArgs } from "../src/migrate.js";
 import { resolveWebspinnerDir } from "../src/webspinner.js";
 import { dedupeSlug, guidToUuid, normalizeRoleId, toSlug } from "../src/transform/ids.js";
 import { rewritePlaceholders, sanitizeXmlText, transformQuery } from "../src/transform/wbpl.js";
-import { buildIndexedLinksFallback, rewriteEsiteClientJs, transformWbll } from "../src/transform/wbll.js";
+import { buildIndexedLinksFallback, pickerResponseFields, rewriteEsiteClientJs, transformWbll } from "../src/transform/wbll.js";
 import { migrateSecurity } from "../src/transform/security.js";
 import { buildPortalUrl, buildWbol, formatSequence } from "../src/transform/wbol.js";
 import { buildMigrationReport, classifyReviewItems } from "../src/report.js";
@@ -18,6 +18,27 @@ import { STWLayout } from "../../webspinner/stwComponents/stwWBLL.js";
 function newFindings() {
 	return { manualReview: [], autoConverted: [], stwCommonReplacements: [] };
 }
+
+test("picker response classification excludes callbacks and unsupported expressions", () => {
+	const simple = `\\A('onclick="eSitePopupListResponse(event, '@dest', '@@id', '@@label', '@@kind' )"')f`;
+	assert.deepEqual(pickerResponseFields(simple)?.fields, ["@@id", "@@label", "@@kind"]);
+	assert.equal(pickerResponseFields(`\\A('onclick="eSitePopupListResponse(event, '@dest', '@@id', '@@label', function(){save()})"')f`), null);
+	assert.equal(pickerResponseFields(`\\A('onclick="eSitePopupListResponse(event, '@dest', getValue() )"')f`), null);
+	assert.equal(pickerResponseFields(`${simple}${simple}`), null);
+});
+
+test("report: includes picker migration guidance only when needed", () => {
+	const stats = { areas: 0, pages: 0, contents: 0, users: 0, stwCommonReplaced: 0 };
+	const validation = { wbolParsed: true, layoutsPassed: 0, layoutsChecked: 0, errors: [] };
+	const findings = newFindings();
+	const report = () => buildMigrationReport(stats, validation, findings, "2026-12-21");
+	assert.doesNotMatch(report(), /AI Assistant: complete `eSitePopupListResponse`/);
+	findings.manualReview.push({ rule: "picker-manual", location: "content:1", detail: "Review picker" });
+	assert.match(report(), /AI Assistant: complete `eSitePopupListResponse`/);
+	assert.match(report(), /Preserve each callback's side effects/);
+	findings.manualReview = [{ rule: "legacy-esite-js", location: "content:2", detail: "eSitePopupListResponse" }];
+	assert.match(report(), /AI Assistant: complete `eSitePopupListResponse`/);
+});
 
 test("ids: guidToUuid, toSlug, dedupeSlug, normalizeRoleId", () => {
 	const u1 = guidToUuid("w", "{765368B7-8041-4383-9F07-29723280E8CE}", "site:0");

@@ -14,7 +14,8 @@ export const STW_COMMON_UUIDS = {
 	search: "c5hu0R0BOZqvwaeyvZ9Q0Mh",
 	languages: "c71FTIWQJ1oO1U7tbtJi1Gj",
 	breadcrumbs: "c5frCCWxZlrOqrWFI3Mb0wd",
-	messageModal: "c8HsLk3VqP0aWm2NyR6DfZ"
+	messageModal: "c8HsLk3VqP0aWm2NyR6DfZ",
+	pickerModal: "c7l3gqALNq91WR27SuDuPp7"
 };
 
 export const STW_COMMON_ALL_UUIDS = new Set(Object.values(STW_COMMON_UUIDS));

@@ -4,7 +4,7 @@
  */
 import { dedupeSlug, guidToUuid, toSlug } from "./ids.js";
 import { sanitizeXmlText, transformQuery } from "./wbpl.js";
-import { rewriteDefaultAspPageLinks, rewriteEsiteClientJs, transformWbll } from "./wbll.js";
+import { pickerResponseFields, rewriteDefaultAspPageLinks, rewriteEsiteClientJs, transformWbll } from "./wbll.js";
 import { matchStwCommonContent, matchStwCommonPage, STW_COMMON_UUIDS } from "./stwCommon.js";
 
 const RENDER_AS_TYPE_MAP = new Map([
@@ -25,10 +25,10 @@ const RENDER_AS_TYPE_MAP = new Map([
 	[-800, "calendar"],
 	[-900, "api"],
 	[-901, "serverside"],
-	[-902, "clientside"]
+	[-902, "resource"]
 ]);
 
-const RAW_LAYOUT_TYPES = new Set(["text", "clientside", "script", "style", "shortcut", "api"]);
+const RAW_LAYOUT_TYPES = new Set(["text", "resource", "shortcut", "api"]);
 
 function inferResourceExtension(content, rawLayout, template) {
 	const layout = String(rawLayout ?? "").trim();
@@ -206,6 +206,31 @@ export function buildWbol(snapshot, security, options = {}, findings) {
 		contentIdToUuid.set(Number(content.fId), guidToUuid("c", content.fGUID, `content:${content.fId}`));
 	}
 
+	const pickerTargets = new Map();
+	if (useCommon) {
+		for (const content of snapshot.contents) {
+			if (Number(content.fRenderAs) !== -300) continue;
+			const id = Number(content.fId);
+			const layouts = textLookup.get(id);
+			if (!layouts) continue;
+			const responses = new Map();
+			for (const lang of portalLangs) {
+				if (!layouts.has(lang)) continue;
+				const response = pickerResponseFields(sanitizeXmlText(layouts.get(lang)).text);
+				if (!response) {
+					responses.clear();
+					break;
+				}
+				responses.set(lang, response);
+			}
+			const first = responses.values().next().value;
+			if (first && [...responses.values()].every(item =>
+				JSON.stringify(item.fields) === JSON.stringify(first.fields))) {
+				pickerTargets.set(id, { uuid: contentIdToUuid.get(id), fields: first.fields, responses });
+			}
+		}
+	}
+
 	const dataSourceMap = new Map(snapshot.dataSources.map((ds) => [Number(ds.fId), String(ds.fName ?? "").trim()]));
 
 	// Index links by fFromContent & identify all contents referenced by Tabs (-105)
@@ -376,6 +401,9 @@ export function buildWbol(snapshot, security, options = {}, findings) {
 			for (const m of String(txt).matchAll(/\*r=(\d+)/gi)) {
 				externallyReferencedContentIds.add(Number(m[1]));
 			}
+			for (const m of String(txt).matchAll(/\bdata-list\s*=\s*(["'])(\d+)\1/gi)) {
+				externallyReferencedContentIds.add(Number(m[2]));
+			}
 		}
 	}
 
@@ -393,7 +421,10 @@ export function buildWbol(snapshot, security, options = {}, findings) {
 		const uuid = contentIdToUuid.get(cid);
 		const renderAs = Number(content.fRenderAs);
 		const exportMeta = exportContentMeta.get(cid);
-		const type = exportMeta ? "text" : (RENDER_AS_TYPE_MAP.get(renderAs) ?? "text");
+		const hasQuery = Boolean(String(content.fQuery ?? "").trim());
+		const type = exportMeta
+			? "text"
+			: (renderAs === -100 && !hasQuery ? "resource" : (RENDER_AS_TYPE_MAP.get(renderAs) ?? "text"));
 		const location = `content:${cid} (${content.fDescription})`;
 
 		const cMeta = contentMeta.get(cid);
@@ -517,6 +548,8 @@ export function buildWbol(snapshot, security, options = {}, findings) {
 					contentIdToPath,
 					pageIdToUuid,
 					contentIdToUuid,
+					pickerTargets,
+					pickerResponse: pickerTargets.get(cid)?.responses.get(lang),
 					exportPageTargets,
 					groupIdToRole: security.groupIdToRole,
 					isTabPanel: tabPanelContentIds.has(cid)
