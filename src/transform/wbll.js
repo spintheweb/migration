@@ -525,7 +525,7 @@ export function pickerResponseFields(layout) {
 }
 
 function rewritePickerInput(attrs, ctx, findings, attachedToInput = true) {
-	if (!/\bdata-list\b/i.test(attrs)) return attrs;
+	if (!/\bdata-list\b/i.test(attrs)) return { attrs, trigger: "" };
 	const list = /\bdata-list\s*=\s*(["'])(\d+)\1/i.exec(attrs);
 	const id = list ? Number(list[2]) : null;
 	const target = ctx.pickerTargets?.get(id);
@@ -540,35 +540,39 @@ function rewritePickerInput(attrs, ctx, findings, attachedToInput = true) {
 			rule: "picker-manual",
 			detail: `Picker data-list${id === null ? "" : `="${id}"`} needs manual migration (unsupported target, destinations, tags, or existing event handlers)`
 		});
-		return attrs;
+		return { attrs, trigger: "" };
 	}
-	const open = `if(typeof stwWS===\`undefined\`||!stwWS||stwWS.readyState!==1){stwMessage(\`Picker connection unavailable\`,\`error\`);return}const p=new URLSearchParams(location.search);new URLSearchParams(this.dataset.stwPickerQs||\`\`).forEach((v,k)=>p.set(k,v));const token=crypto.randomUUID();this.dataset.stwPickerOrigin=token;p.set(\`pickercontent\`,\`${target.uuid}\`);p.set(\`pickertoken\`,token);p.set(\`txt\`,this.value);stwWS.send(JSON.stringify({method:\`PATCH\`,resource:\`${STW_COMMON_UUIDS.pickerModal}\`,options:{section:\`modal\`},search:\`?\`+p.toString()}))`;
-	const clear = "if(!event.isTrusted)return;const f=this.form||this.closest(`form`),r=this.closest(`tr`);if(!f)return;this.dataset.stwPickerDest.split(/\\s+/).forEach(n=>{const a=[...f.elements].filter(x=>x.name===n&&x.type===`hidden`),b=r?a.filter(x=>r.contains(x)):[],v=b.length?b:a;if(v.length===1)v[0].value=``})";
-	const rewritten = attrs
-		.replace(list[0], `data-stw-picker-dest="${dest[2]}"`)
-		.replace(dest[0], "")
-		.replace(/\bdata-qs\s*=/i, "data-stw-picker-qs=")
-		+ ` onclick="${open}" onkeydown="if(event.key===\`Enter\`){event.preventDefault();${open}}" oninput="${clear}"`;
+	const qsMatch = /\bdata-qs\s*=\s*(["'])([^"']*)\1/i.exec(attrs);
+	const qsAttr = qsMatch ? ` data-stw-picker-qs="${qsMatch[2]}"` : "";
+	const mapping = names.map((destName, index) => `${destName}=${target.fields[index].slice(2)}`).join(", ");
+	let cleaned = attrs
+		.replace(list[0], "")
+		.replace(dest[0], "");
+	if (qsMatch) cleaned = cleaned.replace(qsMatch[0], "");
+	cleaned = cleaned.replace(/\s{2,}/g, " ").trim();
+	if (!/\breadonly\b/i.test(cleaned)) cleaned = cleaned ? `${cleaned} readonly` : "readonly";
+	const open = `if(typeof stwWS===\`undefined\`||!stwWS||stwWS.readyState!==1){stwMessage(\`Picker connection unavailable\`,\`error\`);return}const p=new URLSearchParams(location.search);new URLSearchParams(this.dataset.stwPickerQs||\`\`).forEach((v,k)=>p.set(k,v));const t=crypto.randomUUID();this.dataset.stwPickerOrigin=t;p.set(\`pickercontent\`,\`${target.uuid}\`);p.set(\`pickertoken\`,t);stwWS.send(JSON.stringify({method:\`PATCH\`,resource:\`${STW_COMMON_UUIDS.pickerModal}\`,options:{section:\`modal\`},search:\`?\`+p}))`;
+	const trigger = `b('')t('<i class="fa-light fa-fw fa-list"></i>')\\a('type="button" data-stw-picker-map="${mapping}"${qsAttr} onclick="${open}"')`;
 	findings.autoConverted.push({
 		location: ctx.location,
 		rule: "picker-input",
 		detail: `Converted data-list="${id}" to the stwCommon modal picker`
 	});
-	return rewritten;
+	return { attrs: cleaned, trigger };
 }
 
 function rewritePickerRow(arg, ctx, findings) {
 	const response = ctx.pickerResponse;
 	if (!response || arg !== response.rowArg) return null;
-	const prepare = "this.querySelectorAll(`[data-stw-picker-raw]`).forEach((e,i)=>this.setAttribute(`data-stw-picker-value-`+i,encodeURIComponent(e.textContent)))";
-	const row = arg.replace(response.onclick, `data-stw-picker-select role="button" tabindex="0" onclick="${prepare}" onkeydown="if(event.key===\`Enter\`||event.key===\` \`){${prepare}}"`);
-	const values = response.fields.map((field, index) =>
-		`l('')\\a('hidden data-stw-picker-raw')e(';stwPickerValue${index};${field}')`
-	).join("");
+	const row = arg.replace(response.onclick, "").replace(/\s{2,}/g, " ").trim();
+	const values = response.fields.map(field => {
+		const name = field.slice(2);
+		return `v(';;${field}')\\a('hidden data-stw-field="${name}"')`;
+	}).join("");
 	findings.autoConverted.push({
 		location: ctx.location,
 		rule: "picker-response",
-		detail: "Converted eSitePopupListResponse to the stwCommon picker selection contract"
+		detail: "Converted eSitePopupListResponse to the stwCommon named-field picker contract"
 	});
 	return { row, values };
 }
@@ -999,11 +1003,11 @@ export function transformWbll(rawLayout, ctx, findings) {
 				let cleaned = rewritePlaceholders(arg.replaceAll("\\;", ";"), ctx, findings);
 				let previous = idx - 1;
 				while (previous >= 0 && tokens[previous].kind === "ws") previous--;
-				cleaned = rewritePickerInput(cleaned, ctx, findings,
+				const picker = rewritePickerInput(cleaned, ctx, findings,
 					tokens[previous]?.kind === "symbol" && /^(?:e|E)$/.test(tokens[previous].name));
-				cleaned = rewriteEsiteClientJs(cleaned, ctx, findings, { inWbllAttr: true });
+				cleaned = rewriteEsiteClientJs(picker.attrs, ctx, findings, { inWbllAttr: true });
 				cleaned = rewriteDefaultAspPageLinks(cleaned, ctx);
-				out.push(`\\a('${cleaned}')`);
+				out.push(`\\a('${cleaned}')${picker.trigger}`);
 			} else {
 				out.push("\\a");
 			}
@@ -1023,7 +1027,7 @@ export function transformWbll(rawLayout, ctx, findings) {
 				const picker = rewritePickerRow(arg, ctx, findings);
 				if (picker) pickerValues = picker.values;
 				const cleaned = cleanRowAttrArg(picker?.row ?? arg, ctx, findings);
-				out.push(`\\A('${cleaned}')`);
+				if (!picker || cleaned.trim()) out.push(`\\A('${cleaned}')`);
 			} else {
 				out.push("\\A");
 			}
@@ -1313,7 +1317,7 @@ export function transformWbll(rawLayout, ctx, findings) {
 	}
 
 	if (pickerValues) {
-		out.push(`l('Search')e('search;txt;')b(';stwfilter')t('Search')${pickerValues}`);
+		out.push(pickerValues);
 	}
 	return out.join("");
 }
@@ -1324,8 +1328,8 @@ function applyRequiredAfter(tokens, idx, out, ctx, findings) {
 		let cleaned = nextTok.arg != null
 			? rewritePlaceholders(nextTok.arg.replaceAll("\\;", ";"), ctx, findings)
 			: "";
-		cleaned = rewritePickerInput(cleaned, ctx, findings);
-		out.push(`\\a('${appendRequiredToAttrString(cleaned)}')`);
+		const picker = rewritePickerInput(cleaned, ctx, findings);
+		out.push(`\\a('${appendRequiredToAttrString(picker.attrs)}')${picker.trigger}`);
 		return idx + 1;
 	}
 	out.push("\\a('required')");

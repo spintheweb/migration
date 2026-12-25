@@ -27,6 +27,39 @@ test("picker response classification excludes callbacks and unsupported expressi
 	assert.equal(pickerResponseFields(`${simple}${simple}`), null);
 });
 
+test("picker conversion: named-field mapping, readonly input + fa-list trigger, and clean result table", () => {
+	const findings = newFindings();
+	const resultRaw = `\\A('onclick="eSitePopupListResponse(event, '@dest', '@@fId', '@@fDescrizione' )" style="cursor:pointer"')l('Descrizione')f`;
+	const response = pickerResponseFields(resultRaw);
+	assert.ok(response);
+	const pickerTargets = new Map([[5015, { uuid: "c0nc3aIAxm8RfTaRuH1nHzh", fields: response.fields }]]);
+
+	const callerOut = transformWbll(
+		`l('Legge 22')\\the\\a('maxlength="250" data-list="5015" data-dest="fIdLegge22 Legge22" data-qs="&idAttivita={@idAttivita}" autocomplete="off"')\\n`,
+		{ location: "content:5016", renderAs: -500, pickerTargets },
+		findings
+	);
+	assert.match(callerOut, /e\\a\('maxlength="250" autocomplete="off" readonly'\)/);
+	assert.match(callerOut, /fa-list/);
+	assert.match(callerOut, /data-stw-picker-map="fIdLegge22=fId, Legge22=fDescrizione"/);
+	assert.match(callerOut, /data-stw-picker-qs="&idAttivita=\{@idAttivita\}"/);
+	assert.doesNotMatch(callerOut, /\bdata-list=/);
+	assert.doesNotMatch(callerOut, /\bdata-stw-picker-dest=/);
+	assert.doesNotThrow(() => new STWLayout(callerOut));
+
+	const resultOut = transformWbll(
+		resultRaw,
+		{ location: "content:5015", renderAs: -300, pickerResponse: response },
+		findings
+	);
+	assert.match(resultOut, /v\(';;@@fId'\)\\a\('hidden data-stw-field="fId"'\)/);
+	assert.match(resultOut, /v\(';;@@fDescrizione'\)\\a\('hidden data-stw-field="fDescrizione"'\)/);
+	assert.doesNotMatch(resultOut, /stwfilter/);
+	assert.doesNotMatch(resultOut, /eSitePopupListResponse/);
+	assert.doesNotMatch(resultOut, /data-stw-picker-value-/);
+	assert.doesNotThrow(() => new STWLayout(resultOut));
+});
+
 test("report: includes picker migration guidance only when needed", () => {
 	const stats = { areas: 0, pages: 0, contents: 0, users: 0, stwCommonReplaced: 0 };
 	const validation = { wbolParsed: true, layoutsPassed: 0, layoutsChecked: 0, errors: [] };
